@@ -80,6 +80,52 @@ impl TabManager {
         Ok(())
     }
 
+    /// Close a specific tab by ID. Returns an error if the tab is not found.
+    pub fn close_tab(&mut self, id: u64) -> Result<()> {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+            return Err(BrowserError::Tab(format!("Tab {id} not found")));
+        };
+
+        self.tabs.remove(idx);
+
+        if self.tabs.is_empty() {
+            self.active_index = None;
+        } else if let Some(active) = self.active_index {
+            if active == idx {
+                self.active_index = Some(idx.min(self.tabs.len() - 1));
+            } else if active > idx {
+                self.active_index = Some(active - 1);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Select a tab by ID as the active tab. Returns `true` if found.
+    pub fn select_tab(&mut self, id: u64) -> bool {
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+            self.active_index = Some(idx);
+            self.tabs[idx].resume();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Update the stored URL for a tab.
+    pub fn update_tab_url(&mut self, id: u64, url: String) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.url = url;
+        }
+    }
+
+    /// Update the stored title for a tab.
+    pub fn update_tab_title(&mut self, id: u64, title: Option<String>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.title = title;
+        }
+    }
+
     pub fn active_tab_id(&self) -> Option<u64> {
         self.active_index.map(|i| self.tabs[i].id)
     }
@@ -98,5 +144,36 @@ impl TabManager {
 
     pub fn is_empty(&self) -> bool {
         self.tabs.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tab_lifecycle() {
+        let mut manager = TabManager::new();
+        let t1 = manager.open_tab("https://example.com").unwrap();
+        let t2 = manager.open_tab("https://rust-lang.org").unwrap();
+        assert_eq!(manager.len(), 2);
+        assert_eq!(manager.active_tab_id(), Some(t2));
+
+        assert!(manager.select_tab(t1));
+        assert_eq!(manager.active_tab_id(), Some(t1));
+
+        manager.update_tab_title(t1, Some("Example Domain".to_string()));
+        assert_eq!(
+            manager.active_tab().and_then(|t| t.title.as_deref()),
+            Some("Example Domain")
+        );
+
+        manager.close_tab(t2).unwrap();
+        assert_eq!(manager.len(), 1);
+        assert_eq!(manager.active_tab_id(), Some(t1));
+
+        manager.close_active().unwrap();
+        assert!(manager.is_empty());
+        assert_eq!(manager.active_tab_id(), None);
     }
 }

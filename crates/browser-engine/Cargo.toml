@@ -8,3 +8,5 @@ browser-core = { path = "../browser-core" }
 url = "2.5"
 servo = "0.9.0"
 embedder_traits = { package = "servo-embedder-traits", version = "=0.9.0" }
+crossbeam-channel = "0.5"
+rustls = "0.23"
