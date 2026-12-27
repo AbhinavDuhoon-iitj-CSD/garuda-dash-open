@@ -12,12 +12,13 @@ winit = "0.30"
 browser-core = { path = "../browser-core" }
 browser-engine = { path = "../browser-engine" }
 browser-tabs = { path = "../browser-tabs" }
-servo = "0.9.0"
+servo = { version = "0.9.0", features = ["subtlecrypto", "brotli-compression-stream", "webgl"] }
 surfman = "0.14"
 euclid = "0.22"
 url = "2.5"
 egui = "0.28"
-egui-winit = "0.28"
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+libc = "0.2"
 egui_glow = "0.28"
 image = { version = "0.25", default-features = false, features = ["png"] }
 sysinfo = "0.32"

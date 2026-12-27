@@ -1,8 +1,7 @@
 //! Input event translation between `winit 0.30`, `egui 0.28`, and `servo 0.9.0`.
 //!
-//! Because `egui-winit 0.28` targets `winit 0.29`, we translate `winit 0.30`
-//! window events directly into `egui::RawInput` and reuse
-//! `egui_winit::clipboard::Clipboard` for native macOS/desktop copy & paste.
+//! `egui-winit 0.28` targets `winit 0.29`, so `winit 0.30` events are translated here.
+//! Clipboard access uses `arboard` directly.
 
 use std::time::Instant;
 
@@ -68,7 +67,7 @@ pub struct EguiInputBridge {
     modifiers: EguiModifiers,
     winit_modifiers: ModifiersState,
     pointer_pos: Option<Pos2>,
-    clipboard: egui_winit::clipboard::Clipboard,
+    clipboard: Option<arboard::Clipboard>,
     last_cursor: WinitCursorIcon,
 }
 
@@ -80,7 +79,7 @@ impl EguiInputBridge {
             modifiers: EguiModifiers::default(),
             winit_modifiers: ModifiersState::default(),
             pointer_pos: None,
-            clipboard: egui_winit::clipboard::Clipboard::new(None),
+            clipboard: arboard::Clipboard::new().ok(),
             last_cursor: WinitCursorIcon::Default,
         }
     }
@@ -184,7 +183,7 @@ impl EguiInputBridge {
                         return;
                     }
                     "v" => {
-                        if let Some(contents) = self.clipboard.get() {
+                        if let Some(contents) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
                             if !contents.is_empty() {
                                 self.events.push(EguiEvent::Paste(contents));
                             }
@@ -247,7 +246,9 @@ impl EguiInputBridge {
         apply_cursor: bool,
     ) {
         if !output.copied_text.is_empty() {
-            self.clipboard.set(output.copied_text.clone());
+            if let Some(clipboard) = self.clipboard.as_mut() {
+                let _ = clipboard.set_text(output.copied_text.clone());
+            }
         }
 
         if apply_cursor {

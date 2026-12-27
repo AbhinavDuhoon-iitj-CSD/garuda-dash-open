@@ -130,6 +130,25 @@ fn build_servo_preferences(config: &BrowserConfig) -> Preferences {
     prefs.dom_intersection_observer_enabled = true;
     prefs.dom_adoptedstylesheet_enabled = true;
     prefs.layout_css_aspect_ratio_enabled = true;
+    // Off by default in Servo and still experimental, but many web apps need it.
+    prefs.dom_indexeddb_enabled = true;
+    // Fewer pages retained for Back/Forward (Servo's default is 20; constellation.rs:5883).
+    prefs.session_history_max_length = 8;
+    // In-memory HTTP cache entry count (default: 5000 via UnitWeighter; http_cache.rs:319).
+    prefs.network_http_cache_size = 1500;
+    // Bounded worker pools to lower per-process stack/arena overhead without hurting load time.
+    prefs.layout_threads = 2; // default: 3 (prefs.rs:50,601)
+    prefs.thread_pool_workers_max = 2; // default: 4 (threadpool.rs:70)
+    prefs.thread_pool_webrender_workers_max = 2; // default: 4 (painter.rs:218)
+    prefs.thread_pool_async_runtime_workers_max = 4; // default: 6 (async_runtime.rs:52)
+    prefs.thread_pool_canvas_workers = 2; // default: 3 (vello_cpu_backend.rs:159)
+    // Slightly tighter SpiderMonkey GC thresholds (units verified in script_runtime.rs:816-853).
+    // Deliberately keep `js_mem_gc_compacting_enabled = false` (#47577),
+    // `js_mem_gc_incremental_enabled = false`, JIT enabled, `js_mem_max = -1`.
+    prefs.js_mem_gc_malloc_threshold_base_mb = 24; // default: 38
+    prefs.js_mem_gc_urgent_threshold_mb = 12; // default: 16
+    prefs.js_mem_gc_low_frequency_heap_growth = 125; // default: 150
+    prefs.js_mem_gc_high_frequency_heap_growth_max = 200; // default: 300
     prefs.shell_background_color_rgba = [1.0, 1.0, 1.0, 1.0];
     prefs
 }

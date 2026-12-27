@@ -9,16 +9,18 @@ use egui::{
     Align, Align2, Color32, CursorIcon, FontId, Frame, Layout, Margin, Pos2, Rect, Rounding,
     Sense, Stroke, TextureHandle, Vec2,
 };
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{Pid, System};
 
 use crate::icons;
+use crate::memory::process_memory_mb;
 use crate::newtab::{self, PinEditorState, SearchEngine, NEWTAB_URL};
 use crate::theme::{
     self, ThemeMode, ThemePalette, MACOS_TRAFFIC_LIGHT_PAD, NAV_BAR_HEIGHT, SETTINGS_WIDTH,
     SIDEBAR_WIDTH, TAB_BAR_HEIGHT,
 };
 
-const RAM_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const RAM_REFRESH_INTERVAL: Duration = Duration::from_millis(2500);
+const TRIM_NOTICE_DURATION: Duration = Duration::from_secs(4);
 const OMNIBOX_MAX_WIDTH: f32 = 680.0;
 
 /// Actions emitted by chrome, rail, settings inspector, and New Tab page back to `BrowserApp`.
@@ -42,7 +44,14 @@ pub enum ChromeAction {
     SetTheme(ThemeMode),
     SetSearchEngine(SearchEngine),
     StartWindowDrag,
+    /// Sleep background tabs, clear the HTTP cache and return free memory to the OS.
+    TrimMemory,
+    SetSleepAfter(u64),
+    OpenExternally,
 }
+
+/// Choices offered for putting idle background tabs to sleep.
+pub const SLEEP_PRESETS_SECS: [u64; 3] = [15, 45, 120];
 
 #[derive(Clone, Copy)]
 enum NavIcon {
@@ -76,6 +85,9 @@ pub struct ChromeState {
     pub garuda_texture: Option<TextureHandle>,
     pub backdrop_dark: Option<TextureHandle>,
     pub backdrop_light: Option<TextureHandle>,
+    pub sleep_after_secs: u64,
+    pub window_hidden: bool,
+    trim_notice: Option<(String, Instant)>,
     ram_mb: u64,
     last_ram_refresh: Option<Instant>,
     pid: Pid,
@@ -93,7 +105,7 @@ impl ChromeState {
     ) -> Self {
         let mut sys = System::new();
         let pid = Pid::from_u32(std::process::id());
-        let ram_mb = refresh_process_ram_mb(&mut sys, pid);
+        let ram_mb = process_memory_mb(&mut sys, pid);
         Self {
             address_text: initial_url,
             newtab_search_text: String::new(),
@@ -114,6 +126,9 @@ impl ChromeState {
             garuda_texture: None,
             backdrop_dark: None,
             backdrop_light: None,
+            sleep_after_secs: browser_tabs::TAB_SUSPEND_IDLE_SECS,
+            window_hidden: false,
+            trim_notice: None,
             ram_mb,
             last_ram_refresh: Some(Instant::now()),
             pid,
@@ -159,13 +174,53 @@ impl ChromeState {
     }
 
     pub fn maybe_refresh_ram(&mut self) {
+        if self.window_hidden {
+            return;
+        }
         let should_refresh = self
             .last_ram_refresh
             .map(|t| t.elapsed() >= RAM_REFRESH_INTERVAL)
             .unwrap_or(true);
         if should_refresh {
-            self.ram_mb = refresh_process_ram_mb(&mut self.sys, self.pid);
+            self.ram_mb = process_memory_mb(&mut self.sys, self.pid);
             self.last_ram_refresh = Some(Instant::now());
+        }
+    }
+
+    pub fn refresh_ram_now(&mut self) -> u64 {
+        self.ram_mb = process_memory_mb(&mut self.sys, self.pid);
+        self.last_ram_refresh = Some(Instant::now());
+        self.ram_mb
+    }
+
+    /// Record a brief "Trimmed N MB" notice using the real measured delta (including 0).
+    pub fn set_trim_notice(&mut self, before_mb: u64, after_mb: u64) {
+        let delta = before_mb.saturating_sub(after_mb);
+        self.trim_notice = Some((
+            format!("Trimmed {delta} MB"),
+            Instant::now() + TRIM_NOTICE_DURATION,
+        ));
+    }
+
+    pub fn active_trim_notice(&self) -> Option<&str> {
+        let (msg, until) = self.trim_notice.as_ref()?;
+        if Instant::now() < *until {
+            Some(msg.as_str())
+        } else {
+            None
+        }
+    }
+
+    pub fn prune_expired_notice(&mut self) -> bool {
+        if self
+            .trim_notice
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() >= *until)
+        {
+            self.trim_notice = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -198,20 +253,10 @@ impl ChromeState {
     }
 }
 
-fn refresh_process_ram_mb(sys: &mut System, pid: Pid) -> u64 {
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::new().with_memory(),
-    );
-    sys.process(pid)
-        .map(|p| p.memory() / (1024 * 1024))
-        .unwrap_or(0)
-}
-
 /// Snapshot of real runtime diagnostics shown in the Settings inspector.
 pub struct DiagnosticsInfo {
     pub live_webviews: usize,
+    pub live_contexts: usize,
     pub sleeping_tabs: usize,
     pub scale_factor: f32,
 }
@@ -304,7 +349,8 @@ pub fn draw_ui(
                         palette.accent_magenta,
                     );
                 }
-                ctx.request_repaint();
+                // egui subtracts one predicted frame, so this lands near 30 fps.
+                ctx.request_repaint_after(Duration::from_millis(50));
             }
         });
 
@@ -625,17 +671,17 @@ fn draw_nav_bar(
     ui.allocate_ui_at_rect(left_rect, |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if ghost_icon_button(ui, NavIcon::Back, state.can_go_back, false, btn_sz, 14.0, palette, "Back") {
+            if ghost_icon_button(ui, NavIcon::Back, state.can_go_back, false, btn_sz, 14.0, palette, if cfg!(target_os = "macos") { "Back (⌥←)" } else { "Back (Alt+←)" }) {
                 actions.push(ChromeAction::Back);
             }
-            if ghost_icon_button(ui, NavIcon::Forward, state.can_go_forward, false, btn_sz, 14.0, palette, "Forward") {
+            if ghost_icon_button(ui, NavIcon::Forward, state.can_go_forward, false, btn_sz, 14.0, palette, if cfg!(target_os = "macos") { "Forward (⌥→)" } else { "Forward (Alt+→)" }) {
                 actions.push(ChromeAction::Forward);
             }
             if state.is_loading && !is_newtab {
-                if ghost_icon_button(ui, NavIcon::Stop, true, false, btn_sz, 14.0, palette, "Stop") {
+                if ghost_icon_button(ui, NavIcon::Stop, true, false, btn_sz, 14.0, palette, "Stop loading") {
                     actions.push(ChromeAction::Stop);
                 }
-            } else if ghost_icon_button(ui, NavIcon::Reload, !is_newtab, false, btn_sz, 14.0, palette, "Reload") {
+            } else if ghost_icon_button(ui, NavIcon::Reload, !is_newtab, false, btn_sz, 14.0, palette, if cfg!(target_os = "macos") { "Reload (⌘R)" } else { "Reload (Ctrl+R)" }) {
                 actions.push(ChromeAction::Reload);
             }
             if ghost_icon_button(
@@ -646,7 +692,7 @@ fn draw_nav_bar(
                 btn_sz,
                 14.0,
                 palette,
-                "Toggle left rail",
+                if cfg!(target_os = "macos") { "Toggle pins rail (⇧⌘B)" } else { "Toggle pins rail (Ctrl+Shift+B)" },
             ) {
                 actions.push(ChromeAction::ToggleSidebar);
             }
@@ -796,7 +842,7 @@ fn draw_nav_bar(
                 btn_sz,
                 14.0,
                 palette,
-                "Settings",
+                if cfg!(target_os = "macos") { "Settings (⌘,)" } else { "Settings (Ctrl+,)" },
             ) {
                 actions.push(ChromeAction::ToggleSettings);
             }
@@ -810,12 +856,18 @@ fn draw_nav_bar(
             };
 
             let (rss_rect, _) = ui.allocate_exact_size(Vec2::new(ram_pill_w, 24.0), Sense::hover());
+            let pill_id = ui.make_persistent_id("memory_pill");
+            let rss_hovered = ui.rect_contains_pointer(rss_rect)
+                || ui.memory(|m| m.has_focus(pill_id));
             theme::paint_glass_surface(
                 ui.painter(),
                 rss_rect,
                 12.0,
-                palette.glass_rest,
-                Stroke::new(1.0_f32, palette.hairline),
+                if rss_hovered { palette.glass_hover } else { palette.glass_rest },
+                Stroke::new(
+                    1.0_f32,
+                    if rss_hovered { palette.cyan } else { palette.hairline },
+                ),
                 palette.divider,
                 0.0,
             );
@@ -827,10 +879,23 @@ fn draw_nav_bar(
                     ui.label(
                         egui::RichText::new(ram_text)
                             .font(ram_font)
-                            .color(palette.text_secondary),
+                            .color(palette.text_primary),
                     );
                 });
             });
+            let tip = if cfg!(target_os = "macos") {
+                "Memory in use. Click to trim (⇧⌘M)"
+            } else {
+                "Memory in use. Click to trim (Ctrl+Shift+M)"
+            };
+            // Registered after the label so the whole pill receives the click.
+            let pill = ui.interact(rss_rect, pill_id, Sense::click());
+            if pill.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if pill.on_hover_text(tip).clicked() {
+                actions.push(ChromeAction::TrimMemory);
+            }
         });
     });
 }
@@ -944,6 +1009,36 @@ fn draw_settings_inspector(
         }
     }
 
+    ui.add_space(10.0);
+    let sleep_idx = SLEEP_PRESETS_SECS
+        .iter()
+        .position(|&secs| secs == state.sleep_after_secs)
+        .unwrap_or(1);
+    if let Some(next) =
+        segmented_control(ui, &["15 s", "45 s", "2 min"], sleep_idx, palette, "seg_sleep")
+    {
+        actions.push(ChromeAction::SetSleepAfter(SLEEP_PRESETS_SECS[next]));
+    }
+    ui.add_space(8.0);
+    if ui.button("Sleep Other Tabs & Trim RAM").clicked() {
+        actions.push(ChromeAction::TrimMemory);
+    }
+    if let Some(notice) = state.active_trim_notice() {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(notice)
+                .font(FontId::proportional(11.5))
+                .color(palette.status_positive),
+        );
+    }
+    if ui
+        .button("Open page in default browser")
+        .on_hover_text("For video and other things Servo cannot play")
+        .clicked()
+    {
+        actions.push(ChromeAction::OpenExternally);
+    }
+
     ui.add_space(18.0);
 
     section_heading(ui, "LEFT RAIL", palette);
@@ -962,7 +1057,7 @@ fn draw_settings_inspector(
     section_heading(ui, "DIAGNOSTICS", palette);
     ui.add_space(8.0);
     let (card_rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 144.0), Sense::hover());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 168.0), Sense::hover());
     theme::paint_glass_surface(
         ui.painter(),
         card_rect,
@@ -975,11 +1070,26 @@ fn draw_settings_inspector(
     let inner = card_rect.shrink2(Vec2::new(14.0, 14.0));
     ui.allocate_ui_at_rect(inner, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
-        diag_row(ui, "Process RSS", &format!("{} MB", state.ram_mb), palette);
+        diag_row(
+            ui,
+            if cfg!(target_os = "macos") {
+                "Footprint"
+            } else {
+                "Process RSS"
+            },
+            &format!("{} MB", state.ram_mb),
+            palette,
+        );
         diag_row(
             ui,
             "Live WebViews",
             &diagnostics.live_webviews.to_string(),
+            palette,
+        );
+        diag_row(
+            ui,
+            "Live Contexts",
+            &diagnostics.live_contexts.to_string(),
             palette,
         );
         diag_row(

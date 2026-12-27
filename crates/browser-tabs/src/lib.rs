@@ -8,10 +8,38 @@ use url::Url;
 
 /// Maximum number of tabs allowed before enforcing suspension.
 pub const MAX_ACTIVE_TABS: u32 = 20;
-/// Idle duration (seconds) after which a background tab is suspended.
+/// Idle duration (seconds) after which a background tab is suspended by default.
 pub const TAB_SUSPEND_IDLE_SECS: u64 = 45;
+/// Supported background-tab suspend timeout presets (seconds).
+pub const SUSPEND_TIMEOUT_PRESETS: &[u64] = &[15, 45, 120];
 /// Maximum number of closed tabs kept on the reopen stack.
 pub const MAX_CLOSED_TABS: usize = 20;
+
+/// Snap an arbitrary timeout value to the closest valid [`SUSPEND_TIMEOUT_PRESETS`] entry.
+pub fn normalize_suspend_timeout(secs: u64) -> u64 {
+    if SUSPEND_TIMEOUT_PRESETS.contains(&secs) {
+        return secs;
+    }
+    SUSPEND_TIMEOUT_PRESETS
+        .iter()
+        .copied()
+        .min_by_key(|&preset| preset.abs_diff(secs))
+        .unwrap_or(TAB_SUSPEND_IDLE_SECS)
+}
+
+/// Whether a background tab is eligible to be suspended right now.
+///
+/// Never suspends the active tab, `rustium://newtab`, or tabs currently playing media.
+/// Note: unsaved form input cannot be detected via `servo 0.9.0`'s public API.
+pub fn is_eligible_for_suspend(
+    is_active: bool,
+    is_newtab: bool,
+    is_playing_media: bool,
+    idle_secs: u64,
+    timeout_secs: u64,
+) -> bool {
+    !is_active && !is_newtab && !is_playing_media && idle_secs >= timeout_secs
+}
 
 /// Tab manager tracking open tabs, suspension state, LRU live-tab order,
 /// and a bounded stack of recently closed tabs for `Mod+Shift+T`.
@@ -219,18 +247,39 @@ impl TabManager {
 
     /// Return background live tab IDs idle for at least `idle_secs`.
     pub fn tabs_idle_longer_than(&self, idle_secs: u64, now_secs: u64) -> Vec<u64> {
+        self.tabs_idle_longer_than_filtered(idle_secs, now_secs, |_| false)
+    }
+
+    /// Return background live tab IDs eligible for suspension, skipping any tab
+    /// for which `is_protected(tab_id)` returns `true` (e.g. currently playing media).
+    pub fn tabs_idle_longer_than_filtered(
+        &self,
+        idle_secs: u64,
+        now_secs: u64,
+        mut is_protected: impl FnMut(u64) -> bool,
+    ) -> Vec<u64> {
         let active_id = self.active_tab_id();
         self.lru_order
             .iter()
             .copied()
             .filter(|&tid| {
-                if Some(tid) == active_id {
-                    return false;
-                }
-                self.last_active_secs
+                let is_active = Some(tid) == active_id;
+                let is_newtab = self
+                    .tab(tid)
+                    .map(|t| t.url == NEWTAB_URL)
+                    .unwrap_or(false);
+                let elapsed = self
+                    .last_active_secs
                     .get(&tid)
-                    .map(|&last| now_secs.saturating_sub(last) >= idle_secs)
-                    .unwrap_or(false)
+                    .map(|&last| now_secs.saturating_sub(last))
+                    .unwrap_or(0);
+                is_eligible_for_suspend(
+                    is_active,
+                    is_newtab,
+                    is_protected(tid),
+                    elapsed,
+                    idle_secs,
+                )
             })
             .collect()
     }
@@ -250,6 +299,21 @@ impl TabManager {
     pub fn update_tab_title(&mut self, id: u64, title: Option<String>) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
             tab.title = title;
+        }
+    }
+
+    /// Copy a page's URL and title into its tab, allocating only when they changed.
+    pub fn sync_tab(&mut self, id: u64, url: &str, title: Option<&str>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if tab.url != url {
+            self.update_tab_url(id, url.to_string());
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            if tab.title.as_deref() != title {
+                tab.title = title.map(str::to_string);
+            }
         }
     }
 
@@ -455,6 +519,7 @@ mod tests {
             search_engine: SessionSearchEngine::Google,
             warm_tabs: true,
             sidebar_visible: false,
+            sleep_after_secs: 120,
         };
 
         save_session(&tmp_path, &data).unwrap();
@@ -462,5 +527,57 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_path);
 
         assert_eq!(loaded, data);
+    }
+
+    #[test]
+    fn idle_timer_starts_when_a_tab_stops_being_active() {
+        let mut m = TabManager::new();
+        let first = m.open_tab("https://a.example").unwrap();
+        m.mark_live(first, 0);
+        m.touch_active_time(first, 300); // still in use at t=300
+        let second = m.open_tab("https://b.example").unwrap();
+        m.mark_live(second, 301);
+        assert!(m.tabs_idle_longer_than(45, 302).is_empty());
+        assert_eq!(m.tabs_idle_longer_than(45, 345), vec![first]);
+    }
+
+    #[test]
+    fn sync_tab_updates_url_and_title() {
+        let mut m = TabManager::new();
+        let id = m.open_tab("https://a.example").unwrap();
+        m.sync_tab(id, "https://b.example", Some("B"));
+        let tab = m.tab(id).unwrap();
+        assert_eq!((tab.url.as_str(), tab.title.as_deref()), ("https://b.example", Some("B")));
+    }
+
+    #[test]
+    fn suspend_timeout_presets_and_eligibility() {
+        assert_eq!(SUSPEND_TIMEOUT_PRESETS, &[15, 45, 120]);
+        assert_eq!(normalize_suspend_timeout(15), 15);
+        assert_eq!(normalize_suspend_timeout(45), 45);
+        assert_eq!(normalize_suspend_timeout(120), 120);
+        assert_eq!(normalize_suspend_timeout(10), 15);
+        assert_eq!(normalize_suspend_timeout(60), 45);
+        assert_eq!(normalize_suspend_timeout(999), 120);
+
+        assert!(!is_eligible_for_suspend(true, false, false, 300, 45));
+        assert!(!is_eligible_for_suspend(false, true, false, 300, 45));
+        assert!(!is_eligible_for_suspend(false, false, true, 300, 45));
+        assert!(!is_eligible_for_suspend(false, false, false, 44, 45));
+        assert!(is_eligible_for_suspend(false, false, false, 45, 45));
+    }
+
+    #[test]
+    fn filtered_idle_skips_media_playing_tabs() {
+        let mut m = TabManager::new();
+        let media = m.open_tab("https://video.example").unwrap();
+        m.mark_live(media, 10);
+        let idle = m.open_tab("https://article.example").unwrap();
+        m.mark_live(idle, 10);
+        let active = m.open_tab("https://active.example").unwrap();
+        m.mark_live(active, 10);
+
+        let eligible = m.tabs_idle_longer_than_filtered(45, 60, |id| id == media);
+        assert_eq!(eligible, vec![idle]);
     }
 }

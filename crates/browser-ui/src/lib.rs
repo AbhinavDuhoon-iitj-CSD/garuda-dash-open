@@ -3,14 +3,15 @@
 pub mod chrome;
 pub mod icons;
 pub mod input_bridge;
+pub mod memory;
 pub mod newtab;
 pub mod theme;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ use browser_engine::{BrowserEngine, ServoEngine};
 use browser_tabs::session::{
     load_session, save_session, session_file_path, SessionData, SessionPin,
 };
-use browser_tabs::{TabManager, TAB_SUSPEND_IDLE_SECS};
+use browser_tabs::TabManager;
 use chrome::{ChromeAction, ChromeState, DiagnosticsInfo};
 use egui_glow::glow::{self, HasContext as _};
 use input_bridge::{
@@ -30,8 +31,9 @@ use input_bridge::{
 use newtab::{SearchEngine, NEWTAB_URL};
 use servo::{
     ConsoleLogLevel, Cursor as ServoCursor, EventLoopWaker, ImeEvent, InputEvent, InputEventId,
-    InputEventResult, LoadStatus, MouseLeftViewportEvent, OffscreenRenderingContext,
-    RenderingContext, WebView, WebViewBuilder, WebViewDelegate, WindowRenderingContext,
+    InputEventResult, LoadStatus, MediaSessionEvent, MediaSessionPlaybackState,
+    MouseLeftViewportEvent, OffscreenRenderingContext, RenderingContext, WebView, WebViewBuilder,
+    WebViewDelegate, WindowRenderingContext,
 };
 use theme::{ThemeMode, SETTINGS_WIDTH, SIDEBAR_WIDTH, TOP_CHROME_HEIGHT};
 use url::Url;
@@ -45,11 +47,13 @@ use winit::window::{CursorIcon, Window};
 
 const SERVO_INIT_HOME_URL: &str = "https://example.com";
 const ACTIVE_TICK_INTERVAL: Duration = Duration::from_millis(16);
-const LIVE_IDLE_TICK_INTERVAL: Duration = Duration::from_millis(250);
+const LIVE_IDLE_TICK_INTERVAL: Duration = Duration::from_secs(1);
 const IDLE_TICK_INTERVAL: Duration = Duration::from_secs(2);
 const SCROLL_PUMP_DURATION: Duration = Duration::from_millis(450);
 const NAV_PUMP_DURATION: Duration = Duration::from_secs(5);
 const INTERACTION_PUMP_DURATION: Duration = Duration::from_millis(600);
+/// Servo tears pages down asynchronously, so trim a little after dropping one.
+const TRIM_DELAY: Duration = Duration::from_secs(3);
 
 /// Optional CLI/env launch settings parsed by the `rustium` binary.
 #[derive(Debug, Clone, Default)]
@@ -258,6 +262,7 @@ struct TabMeta {
     title: Option<String>,
     is_loading: bool,
     animating: bool,
+    is_playing_media: bool,
     can_go_back: bool,
     can_go_forward: bool,
     cursor: ServoCursor,
@@ -271,6 +276,7 @@ impl TabMeta {
             title: None,
             is_loading,
             animating: false,
+            is_playing_media: false,
             can_go_back: false,
             can_go_forward: false,
             cursor: ServoCursor::Default,
@@ -283,10 +289,12 @@ struct TabWebViewDelegate {
     window: Rc<Window>,
     shared: Rc<RefCell<HashMap<u64, TabMeta>>>,
     debug_web: bool,
+    needs_paint: Rc<Cell<bool>>,
 }
 
 impl WebViewDelegate for TabWebViewDelegate {
     fn notify_new_frame_ready(&self, _webview: WebView) {
+        self.needs_paint.set(true);
         self.window.request_redraw();
     }
 
@@ -381,6 +389,18 @@ impl WebViewDelegate for TabWebViewDelegate {
             eprintln!("[tab:{} console:{level:?}] {message}", self.tab_id);
         }
     }
+
+    fn notify_media_session_event(&self, _webview: WebView, event: MediaSessionEvent) {
+        if let MediaSessionEvent::PlaybackStateChange(state) = event {
+            let playing = matches!(state, MediaSessionPlaybackState::Playing);
+            if self.debug_web {
+                eprintln!("[tab:{}] media_playing -> {playing}", self.tab_id);
+            }
+            if let Some(meta) = self.shared.borrow_mut().get_mut(&self.tab_id) {
+                meta.is_playing_media = playing;
+            }
+        }
+    }
 }
 
 struct RunningState {
@@ -408,6 +428,14 @@ struct RunningState {
     active_pump_until: Instant,
     debug_web: bool,
     session_dirty: bool,
+    proxy: EventLoopProxy<BrowserEvent>,
+    /// One offscreen surface (and so one WebRender instance) shared by all live tabs.
+    shared_offscreen: Weak<OffscreenRenderingContext>,
+    /// Set when Servo has a new frame; otherwise the last one is just blitted again.
+    needs_paint: Rc<Cell<bool>>,
+    next_repaint: Option<Instant>,
+    trim_at: Option<Instant>,
+    trim_debouncer: memory::TrimDebouncer,
 }
 
 impl Drop for RunningState {
@@ -524,6 +552,7 @@ impl RunningState {
             search_engine: self.chrome.search_engine.to_session(),
             warm_tabs: self.chrome.warm_tabs,
             sidebar_visible: self.chrome.sidebar_visible,
+            sleep_after_secs: self.chrome.sleep_after_secs,
         };
         if let Err(e) = save_session(path, &data) {
             eprintln!("Failed to save session: {e}");
@@ -535,9 +564,19 @@ impl RunningState {
         if self.tab_manager.active_tab_id() == Some(tab_id) {
             self.engine.clear_active_webview();
         }
+        // GL objects must be deleted while our context is current.
+        let _ = self.rendering_context.make_current();
         if self.live_webviews.remove(&tab_id).is_some() {
-            let _ = self.rendering_context.make_current();
             self.rendering_context.prepare_for_rendering();
+            self.engine.spin_event_loop();
+            self.trim_at = Some(Instant::now() + TRIM_DELAY);
+            if self.debug_web {
+                eprintln!(
+                    "[mem] dropped tab {tab_id} -> live_webviews={} live_contexts={}",
+                    self.live_webviews.len(),
+                    self.shared_offscreen.strong_count(),
+                );
+            }
         }
         self.tab_manager.mark_suspended(tab_id);
     }
@@ -550,17 +589,126 @@ impl RunningState {
         }
     }
 
-    fn suspend_idle_tabs(&mut self) {
+    /// Returns `true` if any tab was put to sleep.
+    fn suspend_idle_tabs(&mut self) -> bool {
         let now = self.now_secs();
-        let idle = self
-            .tab_manager
-            .tabs_idle_longer_than(TAB_SUSPEND_IDLE_SECS, now);
-        if !idle.is_empty() {
-            for id in idle {
-                self.drop_live_tab(id);
-            }
-            self.window.request_redraw();
+        // The idle clock starts when a tab stops being active, not when it was selected.
+        if let Some(active) = self.tab_manager.active_tab_id() {
+            self.tab_manager.touch_active_time(active, now);
         }
+        let shared = self.shared_tabs.clone();
+        let idle = self.tab_manager.tabs_idle_longer_than_filtered(
+            self.chrome.sleep_after_secs,
+            now,
+            |tid| {
+                shared
+                    .borrow()
+                    .get(&tid)
+                    .map(|m| m.is_playing_media)
+                    .unwrap_or(false)
+            },
+        );
+        let any = !idle.is_empty();
+        for id in idle {
+            self.drop_live_tab(id);
+        }
+        any
+    }
+
+    fn trim_memory(&mut self) {
+        let before_mb = self.chrome.refresh_ram_now();
+        let active = self.tab_manager.active_tab_id();
+        let background: Vec<u64> = self
+            .live_webviews
+            .keys()
+            .copied()
+            .filter(|&id| {
+                let playing = self
+                    .shared_tabs
+                    .borrow()
+                    .get(&id)
+                    .map(|m| m.is_playing_media)
+                    .unwrap_or(false);
+                Some(id) != active && !playing
+            })
+            .collect();
+        for id in background {
+            self.drop_live_tab(id);
+        }
+        if let Some(servo) = self.engine.servo() {
+            servo.network_manager().clear_cache();
+        }
+        memory::reclaim_os_memory();
+        self.trim_debouncer.record(Instant::now());
+        let after_mb = self.chrome.refresh_ram_now();
+        self.chrome.set_trim_notice(before_mb, after_mb);
+        if self.debug_web {
+            eprintln!("[mem] manual trim: {before_mb} MB -> {after_mb} MB");
+        }
+        // Run once more after Servo's threads finish asynchronous teardown.
+        self.trim_at = Some(Instant::now() + TRIM_DELAY);
+        self.window.request_redraw();
+    }
+
+    /// Start Servo the first time a web page is needed.
+    fn ensure_engine(&mut self) -> bool {
+        if self.engine.servo().is_some() {
+            return true;
+        }
+        let config = BrowserConfig {
+            home_url: SERVO_INIT_HOME_URL.to_string(),
+            user_agent: String::new(),
+            hardware_acceleration: true,
+        };
+        let waker = ServoWaker {
+            proxy: self.proxy.clone(),
+        };
+        match self
+            .engine
+            .init_with_waker_and_debug(&config, Box::new(waker), self.debug_web)
+        {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("Failed to initialize ServoEngine: {e}");
+                false
+            }
+        }
+    }
+
+    fn open_externally(&self) {
+        let Some(tab) = self.tab_manager.active_tab() else {
+            return;
+        };
+        // Only web URLs are handed to the OS.
+        if !(tab.url.starts_with("https://") || tab.url.starts_with("http://")) {
+            return;
+        }
+        let mut command = if cfg!(target_os = "macos") {
+            std::process::Command::new("open")
+        } else if cfg!(target_os = "windows") {
+            let mut c = std::process::Command::new("rundll32");
+            c.arg("url.dll,FileProtocolHandler");
+            c
+        } else {
+            std::process::Command::new("xdg-open")
+        };
+        match command.arg(&tab.url).spawn() {
+            // Reap the helper off the UI thread so it does not linger as a zombie.
+            Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+            Err(e) => eprintln!("Could not open the default browser: {e}"),
+        }
+    }
+
+    /// Show only `tab_id`; tabs share a surface, so the others must be hidden.
+    fn show_only(&self, tab_id: u64) {
+        for (&id, live) in &self.live_webviews {
+            if id == tab_id {
+                live.webview.show();
+            } else {
+                live.webview.hide();
+            }
+        }
+        self.needs_paint.set(true);
     }
 
     fn sync_servo_viewport(&mut self, win_size: PhysicalSize<u32>) {
@@ -579,6 +727,7 @@ impl RunningState {
             // Servo's `resize_rendering_context` early-returns if `ctx.size() == new_size`.
             wv.set_hidpi_scale_factor(scale);
             wv.resize(safe_vp_size);
+            self.needs_paint.set(true);
         }
         drain_gl_errors(self.painter.gl(), "sync-viewport");
         drop(_gl_guard);
@@ -591,16 +740,23 @@ impl RunningState {
         if let Some(existing) = self.live_webviews.get(&tab_id) {
             let wv = existing.webview.clone();
             self.tab_manager.mark_live(tab_id, now);
+            self.show_only(tab_id);
             return Some(wv);
         }
 
+        if !self.ensure_engine() {
+            return None;
+        }
         let servo = self.engine.servo()?;
         if self.rendering_context.make_current().is_err() {
             return None;
         }
         let vp = self.content_viewport(self.window.inner_size());
         let safe_size = vp.physical_size();
-        let offscreen_context = Rc::new(self.rendering_context.offscreen_context(safe_size));
+        let offscreen_context = self.shared_offscreen.upgrade().unwrap_or_else(|| {
+            Rc::new(self.rendering_context.offscreen_context(safe_size))
+        });
+        self.shared_offscreen = Rc::downgrade(&offscreen_context);
         self.rendering_context.prepare_for_rendering();
 
         let delegate = Rc::new(TabWebViewDelegate {
@@ -608,6 +764,7 @@ impl RunningState {
             window: self.window.clone(),
             shared: self.shared_tabs.clone(),
             debug_web: self.debug_web,
+            needs_paint: self.needs_paint.clone(),
         });
         let wv = WebViewBuilder::new(servo, offscreen_context.clone())
             .url(url.clone())
@@ -615,7 +772,6 @@ impl RunningState {
             .delegate(delegate)
             .build();
         wv.resize(safe_size);
-        wv.show();
         self.live_webviews.insert(
             tab_id,
             LiveWebView {
@@ -624,6 +780,7 @@ impl RunningState {
             },
         );
         self.tab_manager.mark_live(tab_id, now);
+        self.show_only(tab_id);
         self.engine.set_active_webview(wv.clone());
         self.enforce_live_cap();
         self.bump_pump(NAV_PUMP_DURATION);
@@ -810,7 +967,7 @@ impl RunningState {
 
         if already_live {
             if let Some(wv) = self.live_webviews.get(&active_id).map(|l| l.webview.clone()) {
-                wv.show();
+                self.show_only(active_id);
                 wv.set_focused(true);
                 self.engine.set_active_webview(wv);
             }
@@ -888,16 +1045,8 @@ impl RunningState {
     }
 
     fn sync_chrome_from_active_tab(&mut self, force_url: bool) {
-        let mut tab_updates = Vec::new();
-        {
-            let shared = self.shared_tabs.borrow();
-            for (&id, meta) in shared.iter() {
-                tab_updates.push((id, meta.url.clone(), meta.title.clone()));
-            }
-        }
-        for (id, url, title) in tab_updates {
-            self.tab_manager.update_tab_url(id, url);
-            self.tab_manager.update_tab_title(id, title);
+        for (&id, meta) in self.shared_tabs.borrow().iter() {
+            self.tab_manager.sync_tab(id, &meta.url, meta.title.as_deref());
         }
 
         let Some(active_id) = self.tab_manager.active_tab_id() else {
@@ -979,6 +1128,13 @@ impl RunningState {
                     self.session_dirty = true;
                     self.window.request_redraw();
                 }
+                ChromeAction::TrimMemory => self.trim_memory(),
+                ChromeAction::OpenExternally => self.open_externally(),
+                ChromeAction::SetSleepAfter(secs) => {
+                    self.chrome.sleep_after_secs = secs;
+                    self.session_dirty = true;
+                    self.window.request_redraw();
+                }
                 ChromeAction::StartWindowDrag => {
                     self.chrome_dragging = false;
                     let _ = self.window.drag_window();
@@ -1007,6 +1163,7 @@ impl RunningState {
         if let Some(wv) = self.active_webview() {
             wv.set_hidpi_scale_factor(scale);
             wv.resize(safe_vp_size);
+            self.needs_paint.set(true);
         }
         drain_gl_errors(self.painter.gl(), "resize");
         drop(_gl_guard);
@@ -1038,7 +1195,9 @@ impl RunningState {
         let mut painted_ctx = None;
         if !is_newtab && vp.has_area {
             if let Some(live) = self.active_live() {
-                live.webview.paint();
+                if self.needs_paint.replace(false) {
+                    live.webview.paint();
+                }
                 painted_ctx = Some(live.offscreen_context.clone());
             }
         }
@@ -1075,6 +1234,7 @@ impl RunningState {
         // 4. Run egui with strict single-scale contract (`zoom_factor = 1.0`).
         let diagnostics = DiagnosticsInfo {
             live_webviews: self.live_webviews.len(),
+            live_contexts: self.shared_offscreen.strong_count(),
             sleeping_tabs: self.tab_manager.suspended_count(),
             scale_factor: scale_factor as f32,
         };
@@ -1138,16 +1298,18 @@ impl RunningState {
         // 5. Present composite frame.
         self.rendering_context.present();
 
-        let wants_repaint = full_output
+        // New web frames request their own redraw; this only serves egui's timers.
+        let delay = full_output
             .viewport_output
             .values()
-            .any(|v| v.repaint_delay.is_zero());
-        let needs_web_repaint = !is_newtab
-            && (self.chrome.is_loading
-                || self.active_tab_animating()
-                || Instant::now() < self.active_scroll_until);
-        if wants_repaint || needs_web_repaint {
+            .map(|v| v.repaint_delay)
+            .min()
+            .unwrap_or(Duration::MAX);
+        self.next_repaint = None;
+        if delay.is_zero() {
             self.window.request_redraw();
+        } else {
+            self.next_repaint = Instant::now().checked_add(delay);
         }
 
         if !actions.is_empty() {
@@ -1269,6 +1431,14 @@ impl RunningState {
                     let _ = self.engine.reload();
                     self.window.request_redraw();
                 }
+                true
+            }
+            ("m", true) => {
+                self.trim_memory();
+                true
+            }
+            ("o", true) => {
+                self.open_externally();
                 true
             }
             ("d", false) => {
@@ -1490,24 +1660,8 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
             )
         });
 
-        let mut engine = ServoEngine::new();
-        let config = BrowserConfig {
-            home_url: SERVO_INIT_HOME_URL.to_string(),
-            user_agent: String::new(),
-            hardware_acceleration: true,
-        };
-        let waker = ServoWaker {
-            proxy: self.proxy.clone(),
-        };
-        if let Err(e) = engine.init_with_waker_and_debug(
-            &config,
-            Box::new(waker),
-            self.launch_options.debug_web,
-        ) {
-            eprintln!("Failed to initialize ServoEngine: {e}");
-            event_loop.exit();
-            return;
-        }
+        // Servo itself starts on the first real page, so the New Tab page stays light.
+        let engine = ServoEngine::new();
 
         let mut tab_manager = TabManager::new();
         let shared_tabs = Rc::new(RefCell::new(HashMap::new()));
@@ -1533,6 +1687,7 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
             session.sidebar_visible,
         );
         chrome.garuda_texture = garuda_texture;
+        chrome.sleep_after_secs = session.sleep_after_secs;
 
         let now = Instant::now();
         let mut state = RunningState {
@@ -1558,6 +1713,12 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
             active_pump_until: now,
             debug_web: self.launch_options.debug_web,
             session_dirty: false,
+            proxy: self.proxy.clone(),
+            shared_offscreen: Weak::new(),
+            needs_paint: Rc::new(Cell::new(true)),
+            next_repaint: None,
+            trim_at: None,
+            trim_debouncer: memory::TrimDebouncer::default(),
         };
 
         // Wake ONLY the active tab if it is a real webpage; `rustium://newtab` stays native.
@@ -1611,6 +1772,13 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
             }
             WindowEvent::ModifiersChanged(mods) => {
                 state.input_bridge.on_modifiers_changed(mods.state());
+            }
+            WindowEvent::Occluded(occluded) => {
+                state.chrome.window_hidden = occluded;
+                if !occluded {
+                    state.needs_paint.set(true);
+                    state.window.request_redraw();
+                }
             }
             WindowEvent::Focused(focused) => {
                 state.input_bridge.on_focused(focused);
@@ -1834,37 +2002,57 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
         let is_newtab = state.active_tab_is_newtab();
 
         if now >= state.next_idle_tick {
+            let before = state.chrome.ram_mb();
+            state.chrome.window_hidden = state.window.is_minimized().unwrap_or(false)
+                || state.chrome.window_hidden;
             state.chrome.maybe_refresh_ram();
-            state.suspend_idle_tabs();
+            let slept = state.suspend_idle_tabs();
+            let expired = state.chrome.prune_expired_notice();
             if state.session_dirty {
                 state.persist_session();
             }
             state.next_idle_tick = now + IDLE_TICK_INTERVAL;
+            // Redraw only when something visible changed.
+            if slept || expired || state.chrome.ram_mb() != before {
+                state.window.request_redraw();
+            }
+        }
+        if state.trim_at.is_some_and(|at| now >= at) {
+            state.trim_at = None;
+            if state
+                .trim_debouncer
+                .try_acquire(now, memory::TRIM_DEBOUNCE_INTERVAL)
+            {
+                memory::reclaim_os_memory();
+            }
+        }
+        if state.next_repaint.is_some_and(|at| now >= at) {
+            state.next_repaint = None;
             state.window.request_redraw();
         }
 
-        if state.needs_fast_pump(now) {
-            if now >= state.next_active_tick {
-                state.engine.spin_event_loop();
-                state.sync_chrome_from_active_tab(false);
-                state.next_active_tick = now + ACTIVE_TICK_INTERVAL;
-                state.window.request_redraw();
-            }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                state.next_active_tick.min(state.next_idle_tick),
-            ));
+        // Spin Servo here; repainting is driven by `notify_new_frame_ready`.
+        let interval = if state.needs_fast_pump(now) {
+            Some(ACTIVE_TICK_INTERVAL)
         } else if !is_newtab {
-            if now >= state.next_active_tick {
+            Some(LIVE_IDLE_TICK_INTERVAL)
+        } else {
+            None
+        };
+        let mut wake_at = state.next_idle_tick;
+        if let Some(interval) = interval {
+            // Do not let a slow idle deadline delay the start of a fast pump.
+            if now >= state.next_active_tick || state.next_active_tick > now + interval {
                 state.engine.spin_event_loop();
                 state.sync_chrome_from_active_tab(false);
-                state.next_active_tick = now + LIVE_IDLE_TICK_INTERVAL;
+                state.next_active_tick = now + interval;
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                state.next_active_tick.min(state.next_idle_tick),
-            ));
-        } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(state.next_idle_tick));
+            wake_at = wake_at.min(state.next_active_tick);
         }
+        for deadline in [state.trim_at, state.next_repaint].into_iter().flatten() {
+            wake_at = wake_at.min(deadline);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
     }
 }
 

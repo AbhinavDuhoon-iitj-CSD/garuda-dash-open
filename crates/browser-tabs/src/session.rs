@@ -69,6 +69,13 @@ pub struct SessionData {
     pub warm_tabs: bool,
     #[serde(default = "default_true")]
     pub sidebar_visible: bool,
+    /// Idle seconds before a background tab is put to sleep.
+    #[serde(default = "default_sleep_secs")]
+    pub sleep_after_secs: u64,
+}
+
+fn default_sleep_secs() -> u64 {
+    crate::TAB_SUSPEND_IDLE_SECS
 }
 
 fn default_true() -> bool {
@@ -99,6 +106,7 @@ impl Default for SessionData {
             search_engine: SessionSearchEngine::DuckDuckGo,
             warm_tabs: false,
             sidebar_visible: true,
+            sleep_after_secs: default_sleep_secs(),
         }
     }
 }
