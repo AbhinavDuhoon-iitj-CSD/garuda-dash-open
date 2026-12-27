@@ -2,6 +2,7 @@
 ///
 /// This crate is framework-only — it contains no heavy engine implementations,
 /// ensuring quick compiles and a clean abstraction boundary.
+use serde::{Deserialize, Serialize};
 
 /// An error that can occur anywhere in the browser pipeline.
 #[derive(Debug, thiserror::Error)]
@@ -38,14 +39,16 @@ pub const fn version() -> &'static str {
     "0.1.0"
 }
 
-/// A URL entry for a tab (wrapped so we can carry title + private flags).
-#[derive(Debug, Clone)]
+/// A URL entry for a tab (wrapped so we can carry title, scroll, private, and sleep state).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabEntry {
     pub id: u64,
     pub url: String,
     pub title: Option<String>,
     pub is_private: bool,
     pub is_suspended: bool,
+    #[serde(default)]
+    pub scroll_y: f32,
 }
 
 impl TabEntry {
@@ -56,6 +59,7 @@ impl TabEntry {
             title: None,
             is_private: false,
             is_suspended: false,
+            scroll_y: 0.0,
         }
     }
 

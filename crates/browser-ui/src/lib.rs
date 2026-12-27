@@ -1,4 +1,4 @@
-//! Pure-Rust desktop browser UI for Rustium (Garuda Sweetified theme + live Servo 0.9.0 rendering).
+//! Pure-Rust desktop browser UI for Rustium (Garuda Glass + live Servo 0.9.0 rendering).
 
 pub mod chrome;
 pub mod input_bridge;
@@ -8,38 +8,41 @@ pub mod theme;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use browser_core::BrowserConfig;
 use browser_engine::{BrowserEngine, ServoEngine};
-use browser_tabs::TabManager;
-use chrome::{ChromeAction, ChromeState};
+use browser_tabs::session::{
+    load_session, save_session, session_file_path, SessionData, SessionPin,
+};
+use browser_tabs::{TabManager, TAB_SUSPEND_IDLE_SECS};
+use chrome::{ChromeAction, ChromeState, DiagnosticsInfo};
 use egui_glow::glow::{self, HasContext as _};
 use input_bridge::{
     normalize_navigation_target, servo_cursor_to_winit, servo_keyboard_event,
     servo_mouse_button_event, servo_mouse_move_event, servo_wheel_event, EguiInputBridge,
 };
-use newtab::NEWTAB_URL;
+use newtab::{SearchEngine, NEWTAB_URL};
 use servo::{
     Cursor as ServoCursor, EventLoopWaker, ImeEvent, InputEvent, LoadStatus,
     MouseLeftViewportEvent, OffscreenRenderingContext, RenderingContext, WebView, WebViewBuilder,
     WebViewDelegate, WindowRenderingContext,
 };
-use theme::{SETTINGS_WIDTH, SIDEBAR_WIDTH, TOP_CHROME_HEIGHT};
+use theme::{ThemeMode, SETTINGS_WIDTH, SIDEBAR_WIDTH, TOP_CHROME_HEIGHT};
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::{Key as WinitKey, ModifiersState};
+use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{CursorIcon, Window};
 
-const STARTUP_URL: &str = NEWTAB_URL;
 const SERVO_INIT_HOME_URL: &str = "https://example.com";
-const RAM_TICK_INTERVAL: Duration = Duration::from_secs(2);
+const IDLE_TICK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Saves and restores OpenGL state touched by clearing, blitting, and `egui_glow`
 /// so Servo's WebRender never encounters corrupted bindings or stale GL errors.
@@ -154,7 +157,8 @@ fn drain_gl_errors(gl: &glow::Context, stage: &str) {
     }
 }
 
-/// Physical-pixel bounds of the Servo WebView region inside the main window.
+/// Unified physical-pixel bounds shared by `WebView::resize`, `OffscreenRenderingContext`,
+/// pointer coordinate translation, and OpenGL blit `target_rect`.
 #[derive(Debug, Clone, Copy)]
 struct ContentViewport {
     x: u32,
@@ -202,6 +206,13 @@ impl ContentViewport {
     fn physical_size(&self) -> PhysicalSize<u32> {
         PhysicalSize::new(self.width.max(1), self.height.max(1))
     }
+}
+
+/// Live Servo resources owned by a single non-suspended tab.
+/// Dropping this struct releases both the `WebView` and its `OffscreenRenderingContext`.
+struct LiveWebView {
+    webview: WebView,
+    offscreen_context: Rc<OffscreenRenderingContext>,
 }
 
 /// Custom event loop messages used to wake the winit loop from Servo threads.
@@ -280,7 +291,6 @@ impl WebViewDelegate for TabWebViewDelegate {
         if let Some(meta) = self.shared.borrow_mut().get_mut(&self.tab_id) {
             meta.is_loading = is_loading;
         }
-        eprintln!("Rustium tab {} load status: {status:?}", self.tab_id);
         self.window.request_redraw();
     }
 
@@ -309,12 +319,10 @@ impl WebViewDelegate for TabWebViewDelegate {
 }
 
 struct RunningState {
-    // Field declaration order ensures safe teardown:
-    // WebViews -> ServoEngine -> egui_glow::Painter -> GL contexts -> Window.
-    tab_webviews: HashMap<u64, WebView>,
+    // Drop order: live WebViews + FBOs -> ServoEngine -> egui_glow::Painter -> WindowRenderingContext -> Window.
+    live_webviews: HashMap<u64, LiveWebView>,
     engine: ServoEngine,
     painter: egui_glow::Painter,
-    offscreen_context: Rc<OffscreenRenderingContext>,
     rendering_context: Rc<WindowRenderingContext>,
     window: Rc<Window>,
 
@@ -323,23 +331,39 @@ struct RunningState {
     egui_ctx: egui::Context,
     input_bridge: EguiInputBridge,
     chrome: ChromeState,
+    session_path: Option<PathBuf>,
+    start_instant: Instant,
     cursor_pos_px: Option<PhysicalPosition<f64>>,
     pointer_in_content: bool,
     chrome_dragging: bool,
     webpage_focused: bool,
-    next_ram_tick: Instant,
+    next_idle_tick: Instant,
+    session_dirty: bool,
 }
 
 impl Drop for RunningState {
     fn drop(&mut self) {
+        self.persist_session();
         let _ = self.rendering_context.make_current();
-        self.tab_webviews.clear();
+        self.live_webviews.clear();
         self.engine.clear_active_webview();
         self.painter.destroy();
     }
 }
 
 impl RunningState {
+    fn now_secs(&self) -> u64 {
+        self.start_instant.elapsed().as_secs()
+    }
+
+    fn max_live_webviews(&self) -> usize {
+        if self.chrome.warm_tabs {
+            2
+        } else {
+            1
+        }
+    }
+
     fn content_viewport(&self, win_size: PhysicalSize<u32>) -> ContentViewport {
         ContentViewport::compute(
             win_size,
@@ -356,9 +380,13 @@ impl RunningState {
             .unwrap_or(true)
     }
 
-    fn active_webview(&self) -> Option<WebView> {
+    fn active_live(&self) -> Option<&LiveWebView> {
         let id = self.tab_manager.active_tab_id()?;
-        self.tab_webviews.get(&id).cloned()
+        self.live_webviews.get(&id)
+    }
+
+    fn active_webview(&self) -> Option<WebView> {
+        self.active_live().map(|l| l.webview.clone())
     }
 
     fn window_framebuffer_id(&self) -> Option<glow::NativeFramebuffer> {
@@ -383,6 +411,57 @@ impl RunningState {
         }
     }
 
+    fn persist_session(&mut self) {
+        let Some(path) = &self.session_path else {
+            return;
+        };
+        let data = SessionData {
+            tabs: self.tab_manager.to_persisted_tabs(),
+            active_index: self.tab_manager.active_index().unwrap_or(0),
+            pins: self.chrome.pins.clone(),
+            theme: self.chrome.theme_mode.to_session(),
+            search_engine: self.chrome.search_engine.to_session(),
+            warm_tabs: self.chrome.warm_tabs,
+            sidebar_visible: self.chrome.sidebar_visible,
+        };
+        if let Err(e) = save_session(path, &data) {
+            eprintln!("Failed to save session: {e}");
+        }
+        self.session_dirty = false;
+    }
+
+    fn drop_live_tab(&mut self, tab_id: u64) {
+        if self.tab_manager.active_tab_id() == Some(tab_id) {
+            self.engine.clear_active_webview();
+        }
+        if self.live_webviews.remove(&tab_id).is_some() {
+            let _ = self.rendering_context.make_current();
+            self.rendering_context.prepare_for_rendering();
+        }
+        self.tab_manager.mark_suspended(tab_id);
+    }
+
+    fn enforce_live_cap(&mut self) {
+        let cap = self.max_live_webviews();
+        let evicted = self.tab_manager.evict_lru_tabs(cap);
+        for id in evicted {
+            self.drop_live_tab(id);
+        }
+    }
+
+    fn suspend_idle_tabs(&mut self) {
+        let now = self.now_secs();
+        let idle = self
+            .tab_manager
+            .tabs_idle_longer_than(TAB_SUSPEND_IDLE_SECS, now);
+        if !idle.is_empty() {
+            for id in idle {
+                self.drop_live_tab(id);
+            }
+            self.window.request_redraw();
+        }
+    }
+
     fn sync_servo_viewport(&mut self, win_size: PhysicalSize<u32>) {
         if win_size.width == 0 || win_size.height == 0 {
             return;
@@ -393,9 +472,11 @@ impl RunningState {
             return;
         }
         let _gl_guard = GlStateGuard::save(self.painter.gl().clone());
-        self.offscreen_context.resize(safe_vp_size);
+        let scale = euclid::Scale::new(self.window.scale_factor() as f32);
         if let Some(wv) = self.active_webview() {
-            wv.set_hidpi_scale_factor(euclid::Scale::new(self.window.scale_factor() as f32));
+            // Never pre-resize the offscreen context before `wv.resize()`:
+            // Servo's `resize_rendering_context` early-returns if `ctx.size() == new_size`.
+            wv.set_hidpi_scale_factor(scale);
             wv.resize(safe_vp_size);
         }
         drain_gl_errors(self.painter.gl(), "sync-viewport");
@@ -404,34 +485,49 @@ impl RunningState {
         self.engine.spin_event_loop();
     }
 
-    fn ensure_webview_for_tab(&mut self, tab_id: u64, url: &Url) -> Option<WebView> {
-        if let Some(wv) = self.tab_webviews.get(&tab_id).cloned() {
+    fn ensure_live_webview(&mut self, tab_id: u64, url: &Url) -> Option<WebView> {
+        let now = self.now_secs();
+        if let Some(existing) = self.live_webviews.get(&tab_id) {
+            let wv = existing.webview.clone();
+            self.tab_manager.mark_live(tab_id, now);
             return Some(wv);
         }
+
         let servo = self.engine.servo()?;
+        if self.rendering_context.make_current().is_err() {
+            return None;
+        }
         let vp = self.content_viewport(self.window.inner_size());
         let safe_size = vp.physical_size();
-        self.offscreen_context.resize(safe_size);
+        let offscreen_context = Rc::new(self.rendering_context.offscreen_context(safe_size));
+        self.rendering_context.prepare_for_rendering();
 
         let delegate = Rc::new(TabWebViewDelegate {
             tab_id,
             window: self.window.clone(),
             shared: self.shared_tabs.clone(),
         });
-        let wv = WebViewBuilder::new(servo, self.offscreen_context.clone())
+        let wv = WebViewBuilder::new(servo, offscreen_context.clone())
             .url(url.clone())
             .hidpi_scale_factor(euclid::Scale::new(self.window.scale_factor() as f32))
             .delegate(delegate)
             .build();
-        wv.resize(safe_size);
         wv.show();
-        self.tab_webviews.insert(tab_id, wv.clone());
+        self.live_webviews.insert(
+            tab_id,
+            LiveWebView {
+                webview: wv.clone(),
+                offscreen_context,
+            },
+        );
+        self.tab_manager.mark_live(tab_id, now);
         self.engine.set_active_webview(wv.clone());
+        self.enforce_live_cap();
         self.engine.spin_event_loop();
         Some(wv)
     }
 
-    fn open_new_tab(&mut self, raw_url: &str) {
+    fn open_new_tab(&mut self, raw_url: &str, focus_search: bool) {
         let url = normalize_navigation_target(raw_url, self.chrome.search_engine);
         let url_str = url.to_string();
         let is_newtab = url_str == NEWTAB_URL;
@@ -454,20 +550,65 @@ impl RunningState {
 
         if is_newtab {
             self.engine.clear_active_webview();
+            self.enforce_live_cap();
             self.webpage_focused = false;
             self.chrome.address_text.clear();
             self.chrome.newtab_search_text.clear();
             self.chrome.is_loading = false;
             self.chrome.can_go_back = false;
             self.chrome.can_go_forward = false;
+            if focus_search {
+                self.chrome.focus_newtab_search();
+            }
         } else {
-            self.ensure_webview_for_tab(tab_id, &url);
+            self.ensure_live_webview(tab_id, &url);
             self.chrome.address_text = url_str;
             self.chrome.is_loading = true;
             self.chrome.can_go_back = false;
             self.chrome.can_go_forward = false;
             self.webpage_focused = true;
         }
+        self.session_dirty = true;
+        self.window.request_redraw();
+    }
+
+    fn activate_tab_by_id(&mut self, tab_id: u64) {
+        if let Some(prev_wv) = self.active_webview() {
+            if self.tab_manager.active_tab_id() != Some(tab_id) {
+                prev_wv.hide();
+            }
+        }
+        if !self.tab_manager.select_tab(tab_id) {
+            return;
+        }
+
+        let tab_url = self
+            .tab_manager
+            .tab(tab_id)
+            .map(|t| t.url.clone())
+            .unwrap_or_else(|| NEWTAB_URL.to_string());
+
+        if tab_url == NEWTAB_URL {
+            self.engine.clear_active_webview();
+            self.webpage_focused = false;
+            self.chrome.address_text.clear();
+            self.chrome.is_loading = false;
+            self.chrome.can_go_back = false;
+            self.chrome.can_go_forward = false;
+        } else if let Ok(parsed) = Url::parse(&tab_url) {
+            if let Some(wv) = self.ensure_live_webview(tab_id, &parsed) {
+                wv.show();
+                wv.set_hidpi_scale_factor(euclid::Scale::new(self.window.scale_factor() as f32));
+                let vp = self.content_viewport(self.window.inner_size());
+                wv.resize(vp.physical_size());
+                self.engine.set_active_webview(wv);
+                self.webpage_focused = true;
+            }
+        }
+
+        self.sync_chrome_from_active_tab(true);
+        self.session_dirty = true;
+        self.engine.spin_event_loop();
         self.window.request_redraw();
     }
 
@@ -475,57 +616,26 @@ impl RunningState {
         if self.tab_manager.active_tab_id() == Some(tab_id) {
             return;
         }
-        if let Some(prev_wv) = self.active_webview() {
-            prev_wv.hide();
-        }
-        if !self.tab_manager.select_tab(tab_id) {
-            return;
-        }
-        if let Some(next_wv) = self.tab_webviews.get(&tab_id).cloned() {
-            next_wv.show();
-            let vp = self.content_viewport(self.window.inner_size());
-            next_wv.resize(vp.physical_size());
-            next_wv.set_hidpi_scale_factor(euclid::Scale::new(self.window.scale_factor() as f32));
-            self.engine.set_active_webview(next_wv);
-            self.webpage_focused = true;
-        } else {
-            self.engine.clear_active_webview();
-            self.webpage_focused = false;
-        }
-        self.sync_chrome_from_active_tab(true);
-        self.engine.spin_event_loop();
-        self.window.request_redraw();
+        self.activate_tab_by_id(tab_id);
     }
 
     fn close_tab(&mut self, tab_id: u64) {
         let was_active = self.tab_manager.active_tab_id() == Some(tab_id);
-        if was_active {
-            self.engine.clear_active_webview();
-        }
-        self.tab_webviews.remove(&tab_id);
+        self.drop_live_tab(tab_id);
         self.shared_tabs.borrow_mut().remove(&tab_id);
         let _ = self.tab_manager.close_tab(tab_id);
 
         if self.tab_manager.is_empty() {
-            self.open_new_tab(NEWTAB_URL);
+            self.open_new_tab(NEWTAB_URL, false);
             return;
         }
 
         if was_active {
             if let Some(new_id) = self.tab_manager.active_tab_id() {
-                if let Some(wv) = self.tab_webviews.get(&new_id).cloned() {
-                    wv.show();
-                    let vp = self.content_viewport(self.window.inner_size());
-                    wv.resize(vp.physical_size());
-                    self.engine.set_active_webview(wv);
-                    self.webpage_focused = true;
-                } else {
-                    self.engine.clear_active_webview();
-                    self.webpage_focused = false;
-                }
-                self.sync_chrome_from_active_tab(true);
+                self.activate_tab_by_id(new_id);
             }
         }
+        self.session_dirty = true;
         self.engine.spin_event_loop();
         self.window.request_redraw();
     }
@@ -536,22 +646,36 @@ impl RunningState {
         }
     }
 
+    fn reopen_closed_tab(&mut self) {
+        if let Some(prev_wv) = self.active_webview() {
+            prev_wv.hide();
+        }
+        if let Some(new_id) = self.tab_manager.reopen_last_closed() {
+            if let Some(entry) = self.tab_manager.tab(new_id) {
+                let url = entry.url.clone();
+                let is_newtab = url == NEWTAB_URL;
+                self.shared_tabs
+                    .borrow_mut()
+                    .insert(new_id, TabMeta::new(url, !is_newtab));
+            }
+            self.activate_tab_by_id(new_id);
+        }
+    }
+
     fn navigate_active(&mut self, raw: &str) {
         let url = normalize_navigation_target(raw, self.chrome.search_engine);
         let url_str = url.to_string();
 
         let Some(active_id) = self.tab_manager.active_tab_id() else {
-            self.open_new_tab(&url_str);
+            self.open_new_tab(&url_str, false);
             return;
         };
 
         if url_str == NEWTAB_URL {
-            if let Some(wv) = self.tab_webviews.get(&active_id) {
-                wv.hide();
-            }
-            self.engine.clear_active_webview();
+            self.drop_live_tab(active_id);
             self.tab_manager.update_tab_url(active_id, url_str.clone());
-            self.tab_manager.update_tab_title(active_id, Some("New Tab".to_string()));
+            self.tab_manager
+                .update_tab_title(active_id, Some("New Tab".to_string()));
             if let Some(meta) = self.shared_tabs.borrow_mut().get_mut(&active_id) {
                 meta.url = url_str;
                 meta.url_dirty = false;
@@ -562,11 +686,12 @@ impl RunningState {
             self.chrome.newtab_search_text.clear();
             self.chrome.is_loading = false;
             self.webpage_focused = false;
+            self.session_dirty = true;
             self.window.request_redraw();
             return;
         }
 
-        let already_had_wv = self.tab_webviews.contains_key(&active_id);
+        let already_live = self.live_webviews.contains_key(&active_id);
         self.tab_manager.update_tab_url(active_id, url_str.clone());
         if let Some(meta) = self.shared_tabs.borrow_mut().get_mut(&active_id) {
             meta.url = url_str.clone();
@@ -579,24 +704,80 @@ impl RunningState {
         self.chrome.clear_text_focus(&self.egui_ctx);
         self.webpage_focused = true;
 
-        eprintln!("Rustium navigating to: {url_str}");
-        if already_had_wv {
-            if let Some(wv) = self.tab_webviews.get(&active_id).cloned() {
+        if already_live {
+            if let Some(wv) = self.live_webviews.get(&active_id).map(|l| l.webview.clone()) {
                 wv.show();
                 wv.set_focused(true);
                 self.engine.set_active_webview(wv);
             }
+            self.tab_manager.mark_live(active_id, self.now_secs());
             if let Err(e) = self.engine.navigate(&url) {
                 eprintln!("Navigation error for {url_str}: {e}");
                 self.chrome.is_loading = false;
             }
+        } else if let Some(wv) = self.ensure_live_webview(active_id, &url) {
+            wv.set_focused(true);
+        }
+        self.session_dirty = true;
+        self.window.request_redraw();
+    }
+
+    fn toggle_pin_current(&mut self) {
+        let Some(tab) = self.tab_manager.active_tab() else {
+            return;
+        };
+        if tab.url == NEWTAB_URL {
+            return;
+        }
+        let url = tab.url.clone();
+        let title = tab
+            .title
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                Url::parse(&url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+            })
+            .unwrap_or_else(|| url.clone());
+
+        if let Some(pos) = self.chrome.pins.iter().position(|p| p.url == url) {
+            self.chrome.pins.remove(pos);
         } else {
-            self.ensure_webview_for_tab(active_id, &url);
-            if let Some(wv) = self.tab_webviews.get(&active_id) {
-                wv.set_focused(true);
-            }
+            self.chrome.pins.push(SessionPin::new(title, url));
+        }
+        self.session_dirty = true;
+        self.window.request_redraw();
+    }
+
+    fn add_pin(&mut self, title: String, raw_url: String) {
+        let url = normalize_navigation_target(&raw_url, self.chrome.search_engine).to_string();
+        if url == NEWTAB_URL {
+            return;
+        }
+        if !self.chrome.pins.iter().any(|p| p.url == url) {
+            self.chrome.pins.push(SessionPin::new(title, url));
+            self.session_dirty = true;
         }
         self.window.request_redraw();
+    }
+
+    fn remove_pin(&mut self, url: &str) {
+        self.chrome.pins.retain(|p| p.url != url);
+        self.session_dirty = true;
+        self.window.request_redraw();
+    }
+
+    fn adjust_page_zoom(&mut self, delta: Option<f32>) {
+        if let Some(wv) = self.active_webview() {
+            let next = match delta {
+                Some(d) => (wv.page_zoom() + d).clamp(0.5, 3.0),
+                None => 1.0,
+            };
+            wv.set_page_zoom(next);
+            self.engine.spin_event_loop();
+            self.window.request_redraw();
+        }
     }
 
     fn sync_chrome_from_active_tab(&mut self, force_url: bool) {
@@ -625,6 +806,7 @@ impl RunningState {
                     self.chrome.address_text = meta.url.clone();
                 }
                 meta.url_dirty = false;
+                self.session_dirty = true;
             }
             self.chrome.is_loading = meta.is_loading && meta.url != NEWTAB_URL;
             self.chrome.can_go_back = meta.can_go_back;
@@ -657,30 +839,42 @@ impl RunningState {
                     self.chrome.is_loading = false;
                     self.window.request_redraw();
                 }
-                ChromeAction::NewTab => self.open_new_tab(NEWTAB_URL),
+                ChromeAction::NewTab => self.open_new_tab(NEWTAB_URL, true),
                 ChromeAction::SelectTab(id) => self.select_tab(id),
                 ChromeAction::CloseTab(id) => self.close_tab(id),
+                ChromeAction::TogglePinCurrent => self.toggle_pin_current(),
+                ChromeAction::AddPin { title, url } => self.add_pin(title, url),
+                ChromeAction::RemovePin(url) => self.remove_pin(&url),
                 ChromeAction::ToggleSidebar => {
                     self.chrome.sidebar_visible = !self.chrome.sidebar_visible;
+                    self.session_dirty = true;
                     viewport_changed = true;
                 }
                 ChromeAction::ToggleSettings => {
                     self.chrome.settings_open = !self.chrome.settings_open;
                     viewport_changed = true;
                 }
-                ChromeAction::ToggleTheme => {
-                    self.chrome.theme_mode = self.chrome.theme_mode.toggle();
-                    theme::apply_theme(&self.egui_ctx, self.chrome.theme_mode);
+                ChromeAction::ToggleWarmTabs => {
+                    self.chrome.warm_tabs = !self.chrome.warm_tabs;
+                    self.enforce_live_cap();
+                    self.session_dirty = true;
                     self.window.request_redraw();
                 }
                 ChromeAction::SetTheme(mode) => {
                     self.chrome.theme_mode = mode;
                     theme::apply_theme(&self.egui_ctx, mode);
+                    self.window.set_theme(Some(mode.winit_theme()));
+                    self.session_dirty = true;
                     self.window.request_redraw();
                 }
                 ChromeAction::SetSearchEngine(engine) => {
                     self.chrome.search_engine = engine;
+                    self.session_dirty = true;
                     self.window.request_redraw();
+                }
+                ChromeAction::StartWindowDrag => {
+                    self.chrome_dragging = false;
+                    let _ = self.window.drag_window();
                 }
             }
         }
@@ -702,9 +896,9 @@ impl RunningState {
         self.rendering_context.resize(safe_win_size);
         let vp = self.content_viewport(safe_win_size);
         let safe_vp_size = vp.physical_size();
-        self.offscreen_context.resize(safe_vp_size);
+        let scale = euclid::Scale::new(self.window.scale_factor() as f32);
         if let Some(wv) = self.active_webview() {
-            wv.set_hidpi_scale_factor(euclid::Scale::new(self.window.scale_factor() as f32));
+            wv.set_hidpi_scale_factor(scale);
             wv.resize(safe_vp_size);
         }
         drain_gl_errors(self.painter.gl(), "resize");
@@ -734,11 +928,11 @@ impl RunningState {
         drain_gl_errors(&gl_arc, "pre-render");
 
         // 1. Paint active Servo WebView first (when not on the native New Tab Page).
-        let mut painted_webview = false;
+        let mut painted_ctx = None;
         if !is_newtab && vp.has_area {
-            if let Some(wv) = self.active_webview() {
-                wv.paint();
-                painted_webview = true;
+            if let Some(live) = self.active_live() {
+                live.webview.paint();
+                painted_ctx = Some(live.offscreen_context.clone());
             }
         }
 
@@ -759,9 +953,9 @@ impl RunningState {
         }
 
         // 3. Blit offscreen Servo framebuffer cleanly to `(vp.x, 0) .. (vp.x + vp.width, vp.height)`
-        //    in OpenGL bottom-left coordinates (flush right of sidebar, below top chrome, left of settings).
-        if painted_webview {
-            if let Some(blit) = self.offscreen_context.render_to_parent_callback() {
+        //    in OpenGL bottom-left coordinates.
+        if let Some(offscreen_ctx) = painted_ctx {
+            if let Some(blit) = offscreen_ctx.render_to_parent_callback() {
                 let target_rect = euclid::default::Rect::new(
                     euclid::default::Point2D::new(vp.x as i32, 0),
                     euclid::default::Size2D::new(vp.width as i32, vp.height as i32),
@@ -771,7 +965,12 @@ impl RunningState {
             }
         }
 
-        // 4. Run egui with strict single-scale contract (`zoom_factor = 1.0`, `native_pixels_per_point = scale_factor`).
+        // 4. Run egui with strict single-scale contract (`zoom_factor = 1.0`).
+        let diagnostics = DiagnosticsInfo {
+            live_webviews: self.live_webviews.len(),
+            sleeping_tabs: self.tab_manager.suspended_count(),
+            scale_factor: scale_factor as f32,
+        };
         let raw_input =
             self.input_bridge
                 .take_raw_input(win_size.width, win_size.height, scale_factor);
@@ -779,7 +978,7 @@ impl RunningState {
         let chrome = &mut self.chrome;
         let mut actions = Vec::new();
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            actions = chrome::draw_ui(ctx, tab_manager, chrome, is_newtab, scale_factor as f32);
+            actions = chrome::draw_ui(ctx, tab_manager, chrome, is_newtab, diagnostics);
         });
 
         let pointer_in_webpage = !is_newtab
@@ -845,7 +1044,7 @@ impl RunningState {
         }
     }
 
-    fn shortcut_pressed(&self, modifiers: ModifiersState) -> bool {
+    fn shortcut_modifier(&self, modifiers: ModifiersState) -> bool {
         if modifiers.alt_key() {
             return false;
         }
@@ -856,33 +1055,155 @@ impl RunningState {
         }
     }
 
-    fn handle_shortcut(&mut self, logical_key: &WinitKey) -> bool {
-        let WinitKey::Character(s) = logical_key else {
+    /// Handle Milestone D keyboard shortcuts without hijacking text inputs or web forms
+    /// (except `Mod+L` and `Esc`).
+    fn handle_shortcut(
+        &mut self,
+        logical_key: &WinitKey,
+        modifiers: ModifiersState,
+        text_focused: bool,
+    ) -> bool {
+        // `Esc` closes settings drawer or speed-dial editor first.
+        if matches!(logical_key, WinitKey::Named(NamedKey::Escape)) {
+            if self.chrome.pin_editor.open {
+                self.chrome.pin_editor.close();
+                self.window.request_redraw();
+                return true;
+            }
+            if self.chrome.settings_open && !self.chrome.address_bar_has_focus {
+                self.chrome.settings_open = false;
+                self.sync_servo_viewport(self.window.inner_size());
+                self.window.request_redraw();
+                return true;
+            }
             return false;
-        };
-        match s.to_ascii_lowercase().as_str() {
-            "l" => {
+        }
+
+        // `Alt+Left` / `Alt+Right`: history navigation (only when not typing in chrome).
+        if modifiers.alt_key() && !modifiers.super_key() && !modifiers.control_key() && !text_focused {
+            match logical_key {
+                WinitKey::Named(NamedKey::ArrowLeft) => {
+                    let _ = self.engine.go_back();
+                    self.window.request_redraw();
+                    return true;
+                }
+                WinitKey::Named(NamedKey::ArrowRight) => {
+                    let _ = self.engine.go_forward();
+                    self.window.request_redraw();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // `F5`: reload active tab
+        if matches!(logical_key, WinitKey::Named(NamedKey::F5)) {
+            if !self.active_tab_is_newtab() {
+                let _ = self.engine.reload();
+                self.window.request_redraw();
+            }
+            return true;
+        }
+
+        if !self.shortcut_modifier(modifiers) {
+            return false;
+        }
+
+        // `Mod+L` always focuses the omnibox (even inside a webpage form).
+        if let WinitKey::Character(s) = logical_key {
+            if s.eq_ignore_ascii_case("l") && !modifiers.shift_key() {
                 self.webpage_focused = false;
                 if let Some(wv) = self.active_webview() {
                     wv.set_focused(false);
                 }
                 self.chrome.focus_address_bar();
                 self.window.request_redraw();
+                return true;
+            }
+        }
+
+        // Avoid hijacking editing shortcuts when a chrome text box has focus.
+        if text_focused {
+            return false;
+        }
+
+        // `Mod+Tab` / `Mod+Shift+Tab`: cycle tabs.
+        if matches!(logical_key, WinitKey::Named(NamedKey::Tab)) {
+            let delta = if modifiers.shift_key() { -1 } else { 1 };
+            if let Some(next_id) = self.tab_manager.cycle_tab(delta) {
+                self.activate_tab_by_id(next_id);
+            }
+            return true;
+        }
+
+        let WinitKey::Character(s) = logical_key else {
+            return false;
+        };
+        let lower = s.to_ascii_lowercase();
+        match (lower.as_str(), modifiers.shift_key()) {
+            ("t", false) => {
+                self.open_new_tab(NEWTAB_URL, true);
                 true
             }
-            "t" => {
-                self.open_new_tab(NEWTAB_URL);
+            ("t", true) => {
+                self.reopen_closed_tab();
                 true
             }
-            "w" => {
+            ("w", false) => {
                 self.close_active_tab();
                 true
             }
-            "r" => {
+            ("r", false) => {
                 if !self.active_tab_is_newtab() {
                     let _ = self.engine.reload();
+                    self.window.request_redraw();
                 }
+                true
+            }
+            ("d", false) => {
+                self.toggle_pin_current();
+                true
+            }
+            (",", false) => {
+                self.chrome.settings_open = !self.chrome.settings_open;
+                self.sync_servo_viewport(self.window.inner_size());
                 self.window.request_redraw();
+                true
+            }
+            ("b", true) => {
+                self.chrome.sidebar_visible = !self.chrome.sidebar_visible;
+                self.session_dirty = true;
+                self.sync_servo_viewport(self.window.inner_size());
+                self.window.request_redraw();
+                true
+            }
+            ("=", _) | ("+", _) => {
+                self.adjust_page_zoom(Some(0.1));
+                true
+            }
+            ("-", false) => {
+                self.adjust_page_zoom(Some(-0.1));
+                true
+            }
+            ("0", false) => {
+                self.adjust_page_zoom(None);
+                true
+            }
+            ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8", false) => {
+                if let Ok(n) = lower.parse::<usize>() {
+                    if let Some(id) = self.tab_manager.select_index(n - 1) {
+                        self.activate_tab_by_id(id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            ("9", false) => {
+                let last = self.tab_manager.len().saturating_sub(1);
+                if let Some(id) = self.tab_manager.select_index(last) {
+                    self.activate_tab_by_id(id);
+                }
                 true
             }
             _ => false,
@@ -936,13 +1257,35 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
             .and_then(|l| l.window_icon.clone())
             .or_else(theme::fallback_window_icon);
 
+        // Restore theme before creating the window so native OS chrome matches immediately.
+        let session_path = session_file_path();
+        let session = session_path
+            .as_deref()
+            .map(load_session)
+            .unwrap_or_default();
+        let theme_mode = ThemeMode::from_session(session.theme);
+        let search_engine = SearchEngine::from_session(session.search_engine);
+
         let mut attrs = Window::default_attributes()
             .with_title("Rustium")
             .with_inner_size(LogicalSize::new(win_logical_w, win_logical_h))
             .with_min_inner_size(LogicalSize::new(640.0, 420.0))
-            .with_window_icon(window_icon);
+            .with_window_icon(window_icon)
+            .with_theme(Some(theme_mode.winit_theme()));
         if let Some(pos) = win_pos {
             attrs = attrs.with_position(pos);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs = attrs
+                .with_titlebar_transparent(true)
+                .with_title_hidden(true)
+                .with_fullsize_content_view(true);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            attrs = attrs.with_decorations(true);
         }
 
         let window = match event_loop.create_window(attrs) {
@@ -991,13 +1334,10 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
             return;
         }
 
-        let initial_vp =
-            ContentViewport::compute(win_size, window.scale_factor(), true, false);
-        let offscreen_context =
-            Rc::new(rendering_context.offscreen_context(initial_vp.physical_size()));
-
         let egui_gl = {
             let (device, gl_ctx) = rendering_context.surfman_details();
+            // `egui_glow::Painter::new` requires `Arc<glow::Context>`; all GL calls stay on the UI thread.
+            #[allow(clippy::arc_with_non_send_sync)]
             // Safety: `rendering_context` is current on this UI thread and `get_proc_address`
             // loads function pointers valid for the lifetime of this shared GL context.
             unsafe {
@@ -1019,12 +1359,10 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
         rendering_context.prepare_for_rendering();
         drain_gl_errors(&egui_gl, "init");
 
-        // Keep `zoom_factor` strictly at `1.0`! Never call `set_pixels_per_point` before the
-        // first frame, otherwise egui 0.28 computes `zoom = scale / 1.0` and double-multiplies
-        // `pixels_per_point = scale * scale` (4.0 on Retina 2.0!).
+        // Keep `zoom_factor` strictly at `1.0` so Retina scaling never double-multiplies.
         let egui_ctx = egui::Context::default();
         egui_ctx.set_zoom_factor(1.0);
-        theme::apply_theme(&egui_ctx, theme::ThemeMode::Dark);
+        theme::apply_theme(&egui_ctx, theme_mode);
 
         let garuda_texture = logo.map(|l| {
             egui_ctx.load_texture(
@@ -1048,32 +1386,57 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
             event_loop.exit();
             return;
         }
-        engine.set_rendering_context(offscreen_context.clone());
 
-        let mut chrome = ChromeState::new(String::new());
+        let mut tab_manager = TabManager::new();
+        let shared_tabs = Rc::new(RefCell::new(HashMap::new()));
+        if session.tabs.is_empty() {
+            let _ = tab_manager.open_tab(NEWTAB_URL);
+        } else {
+            for t in &session.tabs {
+                let id = tab_manager.open_tab_asleep(&t.url, t.title.clone(), t.scroll_y);
+                let mut meta = TabMeta::new(t.url.clone(), false);
+                meta.title = t.title.clone();
+                shared_tabs.borrow_mut().insert(id, meta);
+            }
+            let idx = session.active_index.min(tab_manager.len().saturating_sub(1));
+            tab_manager.select_index(idx);
+        }
+
+        let mut chrome = ChromeState::new(
+            String::new(),
+            session.pins,
+            theme_mode,
+            search_engine,
+            session.warm_tabs,
+            session.sidebar_visible,
+        );
         chrome.garuda_texture = garuda_texture;
 
         let mut state = RunningState {
-            tab_webviews: HashMap::new(),
+            live_webviews: HashMap::new(),
             engine,
             painter,
-            offscreen_context,
             rendering_context,
             window,
-            tab_manager: TabManager::new(),
-            shared_tabs: Rc::new(RefCell::new(HashMap::new())),
+            tab_manager,
+            shared_tabs,
             egui_ctx,
             input_bridge: EguiInputBridge::new(),
             chrome,
+            session_path,
+            start_instant: Instant::now(),
             cursor_pos_px: None,
             pointer_in_content: false,
             chrome_dragging: false,
             webpage_focused: false,
-            next_ram_tick: Instant::now() + RAM_TICK_INTERVAL,
+            next_idle_tick: Instant::now() + IDLE_TICK_INTERVAL,
+            session_dirty: false,
         };
 
-        // Start instantaneously on the native Garuda New Tab Page (0ms, zero extra RAM).
-        state.open_new_tab(STARTUP_URL);
+        // Wake ONLY the active tab if it is a real webpage; `rustium://newtab` stays native.
+        if let Some(active_id) = state.tab_manager.active_tab_id() {
+            state.activate_tab_by_id(active_id);
+        }
         state.window.set_cursor(CursorIcon::Default);
         self.running = Some(state);
     }
@@ -1113,7 +1476,6 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
                 state.handle_resize(new_size);
             }
             WindowEvent::ScaleFactorChanged { .. } => {
-                // Keep `zoom_factor` strictly 1.0 so `pixels_per_point == native_pixels_per_point`.
                 state.egui_ctx.set_zoom_factor(1.0);
                 let size = state.window.inner_size();
                 state.handle_resize(size);
@@ -1177,6 +1539,23 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
                 button,
                 ..
             } => {
+                // Mouse back/forward buttons navigate history anywhere in the window.
+                if btn_state == ElementState::Pressed {
+                    match button {
+                        MouseButton::Back => {
+                            let _ = state.engine.go_back();
+                            state.window.request_redraw();
+                            return;
+                        }
+                        MouseButton::Forward => {
+                            let _ = state.engine.go_forward();
+                            state.window.request_redraw();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
                 let is_newtab = state.active_tab_is_newtab();
                 let vp = state.content_viewport(state.window.inner_size());
                 let pos = state
@@ -1240,10 +1619,10 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let mods = state.input_bridge.winit_modifiers();
+                let text_focused = state.chrome.any_text_has_focus();
                 if event.state == ElementState::Pressed
                     && !event.repeat
-                    && state.shortcut_pressed(mods)
-                    && state.handle_shortcut(&event.logical_key)
+                    && state.handle_shortcut(&event.logical_key, mods, text_focused)
                 {
                     return;
                 }
@@ -1287,11 +1666,15 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
         };
 
         let now = Instant::now();
-        if now >= state.next_ram_tick {
+        if now >= state.next_idle_tick {
             state.chrome.maybe_refresh_ram();
-            state.next_ram_tick = now + RAM_TICK_INTERVAL;
+            state.suspend_idle_tabs();
+            if state.session_dirty {
+                state.persist_session();
+            }
+            state.next_idle_tick = now + IDLE_TICK_INTERVAL;
             state.window.request_redraw();
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(state.next_ram_tick));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(state.next_idle_tick));
     }
 }

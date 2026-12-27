@@ -594,6 +594,7 @@ dependencies = [
 name = "browser-core"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "thiserror 2.0.24",
  "url",
 ]
@@ -615,6 +616,8 @@ name = "browser-tabs"
 version = "0.1.0"
 dependencies = [
  "browser-core",
+ "serde",
+ "serde_json",
  "url",
 ]
 
