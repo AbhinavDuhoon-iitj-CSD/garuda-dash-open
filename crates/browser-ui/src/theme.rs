@@ -30,8 +30,8 @@ impl ThemeMode {
 
     pub fn to_session(self) -> SessionTheme {
         match self {
-            SessionTheme::Dark => SessionTheme::Dark,
-            SessionTheme::Light => SessionTheme::Light,
+            Self::Dark => SessionTheme::Dark,
+            Self::Light => SessionTheme::Light,
         }
     }
 
