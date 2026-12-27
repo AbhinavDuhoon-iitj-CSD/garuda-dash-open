@@ -39,7 +39,7 @@ use theme::{ThemeMode, SETTINGS_WIDTH, SIDEBAR_WIDTH, TOP_CHROME_HEIGHT};
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, MouseButton, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -403,6 +403,32 @@ impl WebViewDelegate for TabWebViewDelegate {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PendingWheelDelta {
+    Line(f32, f32),
+    Pixel(f64, f64),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingWheel {
+    delta: PendingWheelDelta,
+    pos_px: PhysicalPosition<f64>,
+    vp_x: f64,
+    vp_y_from_top: f64,
+    modifiers: ModifiersState,
+}
+
+impl PendingWheel {
+    fn to_mouse_scroll_delta(self) -> MouseScrollDelta {
+        match self.delta {
+            PendingWheelDelta::Line(x, y) => MouseScrollDelta::LineDelta(x, y),
+            PendingWheelDelta::Pixel(x, y) => {
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(x, y))
+            }
+        }
+    }
+}
+
 struct RunningState {
     // Drop order: live WebViews + FBOs -> ServoEngine -> egui_glow::Painter -> WindowRenderingContext -> Window.
     live_webviews: HashMap<u64, LiveWebView>,
@@ -436,6 +462,8 @@ struct RunningState {
     next_repaint: Option<Instant>,
     trim_at: Option<Instant>,
     trim_debouncer: memory::TrimDebouncer,
+    pending_wheel: Option<PendingWheel>,
+    pending_resize: Option<PhysicalSize<u32>>,
 }
 
 impl Drop for RunningState {
@@ -1172,7 +1200,99 @@ impl RunningState {
         self.window.request_redraw();
     }
 
+    fn flush_pending_wheel(&mut self) {
+        let Some(pw) = self.pending_wheel.take() else {
+            return;
+        };
+        if let Some(wv) = self.active_webview() {
+            if self.debug_web {
+                eprintln!(
+                    "[wheel:flush] delta={:?} vp_pos=({:.1},{:.1})",
+                    pw.delta,
+                    pw.pos_px.x - pw.vp_x,
+                    pw.pos_px.y - pw.vp_y_from_top,
+                );
+            }
+            wv.notify_input_event(servo_wheel_event(
+                pw.to_mouse_scroll_delta(),
+                pw.pos_px,
+                pw.vp_x,
+                pw.vp_y_from_top,
+                pw.modifiers,
+            ));
+            self.engine.spin_event_loop();
+        }
+    }
+
+    fn queue_wheel_event(
+        &mut self,
+        delta: MouseScrollDelta,
+        pos_px: PhysicalPosition<f64>,
+        vp_x: f64,
+        vp_y_from_top: f64,
+        modifiers: ModifiersState,
+    ) {
+        let next = match delta {
+            MouseScrollDelta::LineDelta(x, y) => PendingWheelDelta::Line(x, y),
+            MouseScrollDelta::PixelDelta(p) => PendingWheelDelta::Pixel(p.x, p.y),
+        };
+        match (self.pending_wheel.as_mut(), next) {
+            (
+                Some(PendingWheel {
+                    delta: PendingWheelDelta::Pixel(ax, ay),
+                    pos_px: ap,
+                    vp_x: avx,
+                    vp_y_from_top: avy,
+                    modifiers: am,
+                }),
+                PendingWheelDelta::Pixel(bx, by),
+            ) => {
+                *ax += bx;
+                *ay += by;
+                *ap = pos_px;
+                *avx = vp_x;
+                *avy = vp_y_from_top;
+                *am = modifiers;
+            }
+            (
+                Some(PendingWheel {
+                    delta: PendingWheelDelta::Line(ax, ay),
+                    pos_px: ap,
+                    vp_x: avx,
+                    vp_y_from_top: avy,
+                    modifiers: am,
+                }),
+                PendingWheelDelta::Line(bx, by),
+            ) => {
+                *ax += bx;
+                *ay += by;
+                *ap = pos_px;
+                *avx = vp_x;
+                *avy = vp_y_from_top;
+                *am = modifiers;
+            }
+            _ => {
+                if self.pending_wheel.is_some() {
+                    self.flush_pending_wheel();
+                }
+                self.pending_wheel = Some(PendingWheel {
+                    delta: next,
+                    pos_px,
+                    vp_x,
+                    vp_y_from_top,
+                    modifiers,
+                });
+            }
+        }
+    }
+
     fn render(&mut self) {
+        // Coalesce bursty resize & trackpad scroll events to once per frame.
+        if let Some(new_size) = self.pending_resize.take() {
+            self.handle_resize(new_size);
+        }
+        self.flush_pending_wheel();
+
         let win_size = self.window.inner_size();
         if win_size.width == 0 || win_size.height == 0 {
             return;
@@ -1719,6 +1839,8 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
             next_repaint: None,
             trim_at: None,
             trim_debouncer: memory::TrimDebouncer::default(),
+            pending_wheel: None,
+            pending_resize: None,
         };
 
         // Wake ONLY the active tab if it is a real webpage; `rustium://newtab` stays native.
@@ -1763,7 +1885,10 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
                 state.render();
             }
             WindowEvent::Resized(new_size) => {
-                state.handle_resize(new_size);
+                if new_size.width > 0 && new_size.height > 0 {
+                    state.pending_resize = Some(new_size);
+                    state.window.request_redraw();
+                }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 state.egui_ctx.set_zoom_factor(1.0);
@@ -1915,27 +2040,17 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
                         vp.y_from_top as f64 + vp.height as f64 * 0.5,
                     ));
                     if should_forward_wheel_to_servo(delta, phase) {
-                        if let Some(wv) = state.active_webview() {
-                            let mods = state.input_bridge.winit_modifiers();
-                            if state.debug_web {
-                                eprintln!(
-                                    "[wheel] delta={delta:?} phase={phase:?} vp_pos=({:.1},{:.1})",
-                                    target_pos.x - vp.x as f64,
-                                    target_pos.y - vp.y_from_top as f64,
-                                );
-                            }
-                            wv.notify_input_event(servo_wheel_event(
-                                delta,
-                                target_pos,
-                                vp.x as f64,
-                                vp.y_from_top as f64,
-                                mods,
-                            ));
-                        }
+                        let mods = state.input_bridge.winit_modifiers();
+                        state.queue_wheel_event(
+                            delta,
+                            target_pos,
+                            vp.x as f64,
+                            vp.y_from_top as f64,
+                            mods,
+                        );
                     }
-                    // Keep Servo spinning and repainting smoothly for wheel & trackpad inertia.
+                    // Keep Servo spinning and repainting smoothly for coalesced wheel & inertia.
                     state.bump_scroll(SCROLL_PUMP_DURATION);
-                    state.engine.spin_event_loop();
                     state.window.request_redraw();
                 } else {
                     state
@@ -2031,6 +2146,9 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
             state.window.request_redraw();
         }
 
+        if now >= state.next_active_tick && state.pending_wheel.is_some() {
+            state.flush_pending_wheel();
+        }
         // Spin Servo here; repainting is driven by `notify_new_frame_ready`.
         let interval = if state.needs_fast_pump(now) {
             Some(ACTIVE_TICK_INTERVAL)

@@ -89,6 +89,7 @@ pub struct ChromeState {
     pub window_hidden: bool,
     trim_notice: Option<(String, Instant)>,
     ram_mb: u64,
+    ram_label: String,
     last_ram_refresh: Option<Instant>,
     pid: Pid,
     sys: System,
@@ -130,6 +131,7 @@ impl ChromeState {
             window_hidden: false,
             trim_notice: None,
             ram_mb,
+            ram_label: format!("{ram_mb} MB"),
             last_ram_refresh: Some(Instant::now()),
             pid,
             sys,
@@ -182,13 +184,21 @@ impl ChromeState {
             .map(|t| t.elapsed() >= RAM_REFRESH_INTERVAL)
             .unwrap_or(true);
         if should_refresh {
-            self.ram_mb = process_memory_mb(&mut self.sys, self.pid);
+            let next = process_memory_mb(&mut self.sys, self.pid);
+            if next != self.ram_mb {
+                self.ram_mb = next;
+                self.ram_label = format!("{next} MB");
+            }
             self.last_ram_refresh = Some(Instant::now());
         }
     }
 
     pub fn refresh_ram_now(&mut self) -> u64 {
-        self.ram_mb = process_memory_mb(&mut self.sys, self.pid);
+        let next = process_memory_mb(&mut self.sys, self.pid);
+        if next != self.ram_mb {
+            self.ram_mb = next;
+            self.ram_label = format!("{next} MB");
+        }
         self.last_ram_refresh = Some(Instant::now());
         self.ram_mb
     }
@@ -655,11 +665,11 @@ fn draw_nav_bar(
 ) {
     let row_rect = ui.max_rect();
     let btn_sz = Vec2::new(28.0, 28.0);
-    let ram_text = format!("{} MB", state.ram_mb);
+    let ram_text = state.ram_label.as_str();
     let ram_font = FontId::proportional(11.0);
     let ram_text_w = ui
         .painter()
-        .layout_no_wrap(ram_text.clone(), ram_font.clone(), palette.text_secondary)
+        .layout_no_wrap(ram_text.to_owned(), ram_font.clone(), palette.text_secondary)
         .size()
         .x;
     let ram_pill_w = ram_text_w + 26.0;
@@ -1077,7 +1087,7 @@ fn draw_settings_inspector(
             } else {
                 "Process RSS"
             },
-            &format!("{} MB", state.ram_mb),
+            &state.ram_label,
             palette,
         );
         diag_row(
