@@ -1,6 +1,7 @@
-//! Pure-Rust desktop browser UI for Rustium (Garuda Glass + live Servo 0.9.0 rendering).
+//! Pure-Rust desktop browser UI for Rustium (Garuda Dragonized Translucent + live Servo 0.9.0).
 
 pub mod chrome;
+pub mod icons;
 pub mod input_bridge;
 pub mod newtab;
 pub mod theme;
@@ -23,13 +24,14 @@ use chrome::{ChromeAction, ChromeState, DiagnosticsInfo};
 use egui_glow::glow::{self, HasContext as _};
 use input_bridge::{
     normalize_navigation_target, servo_cursor_to_winit, servo_keyboard_event,
-    servo_mouse_button_event, servo_mouse_move_event, servo_wheel_event, EguiInputBridge,
+    servo_mouse_button_event, servo_mouse_move_event, servo_wheel_event,
+    should_forward_wheel_to_servo, EguiInputBridge,
 };
 use newtab::{SearchEngine, NEWTAB_URL};
 use servo::{
-    Cursor as ServoCursor, EventLoopWaker, ImeEvent, InputEvent, LoadStatus,
-    MouseLeftViewportEvent, OffscreenRenderingContext, RenderingContext, WebView, WebViewBuilder,
-    WebViewDelegate, WindowRenderingContext,
+    ConsoleLogLevel, Cursor as ServoCursor, EventLoopWaker, ImeEvent, InputEvent, InputEventId,
+    InputEventResult, LoadStatus, MouseLeftViewportEvent, OffscreenRenderingContext,
+    RenderingContext, WebView, WebViewBuilder, WebViewDelegate, WindowRenderingContext,
 };
 use theme::{ThemeMode, SETTINGS_WIDTH, SIDEBAR_WIDTH, TOP_CHROME_HEIGHT};
 use url::Url;
@@ -42,7 +44,21 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{CursorIcon, Window};
 
 const SERVO_INIT_HOME_URL: &str = "https://example.com";
+const ACTIVE_TICK_INTERVAL: Duration = Duration::from_millis(16);
+const LIVE_IDLE_TICK_INTERVAL: Duration = Duration::from_millis(250);
 const IDLE_TICK_INTERVAL: Duration = Duration::from_secs(2);
+const SCROLL_PUMP_DURATION: Duration = Duration::from_millis(450);
+const NAV_PUMP_DURATION: Duration = Duration::from_secs(5);
+const INTERACTION_PUMP_DURATION: Duration = Duration::from_millis(600);
+
+/// Optional CLI/env launch settings parsed by the `rustium` binary.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOptions {
+    /// Emit concise Servo console, load-status, animation, and input diagnostics to stderr.
+    pub debug_web: bool,
+    /// Optional URL to open immediately in the active tab on startup.
+    pub initial_url: Option<String>,
+}
 
 /// Saves and restores OpenGL state touched by clearing, blitting, and `egui_glow`
 /// so Servo's WebRender never encounters corrupted bindings or stale GL errors.
@@ -241,6 +257,7 @@ struct TabMeta {
     url_dirty: bool,
     title: Option<String>,
     is_loading: bool,
+    animating: bool,
     can_go_back: bool,
     can_go_forward: bool,
     cursor: ServoCursor,
@@ -253,6 +270,7 @@ impl TabMeta {
             url_dirty: false,
             title: None,
             is_loading,
+            animating: false,
             can_go_back: false,
             can_go_forward: false,
             cursor: ServoCursor::Default,
@@ -264,6 +282,7 @@ struct TabWebViewDelegate {
     tab_id: u64,
     window: Rc<Window>,
     shared: Rc<RefCell<HashMap<u64, TabMeta>>>,
+    debug_web: bool,
 }
 
 impl WebViewDelegate for TabWebViewDelegate {
@@ -272,6 +291,9 @@ impl WebViewDelegate for TabWebViewDelegate {
     }
 
     fn notify_url_changed(&self, _webview: WebView, url: Url) {
+        if self.debug_web {
+            eprintln!("[tab:{}] url -> {url}", self.tab_id);
+        }
         if let Some(meta) = self.shared.borrow_mut().get_mut(&self.tab_id) {
             meta.url = url.to_string();
             meta.url_dirty = true;
@@ -280,13 +302,29 @@ impl WebViewDelegate for TabWebViewDelegate {
     }
 
     fn notify_page_title_changed(&self, _webview: WebView, title: Option<String>) {
+        if self.debug_web {
+            eprintln!("[tab:{}] title -> {:?}", self.tab_id, title);
+        }
         if let Some(meta) = self.shared.borrow_mut().get_mut(&self.tab_id) {
             meta.title = title;
         }
         self.window.request_redraw();
     }
 
+    fn notify_animating_changed(&self, _webview: WebView, animating: bool) {
+        if self.debug_web {
+            eprintln!("[tab:{}] animating -> {animating}", self.tab_id);
+        }
+        if let Some(meta) = self.shared.borrow_mut().get_mut(&self.tab_id) {
+            meta.animating = animating;
+        }
+        self.window.request_redraw();
+    }
+
     fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
+        if self.debug_web {
+            eprintln!("[tab:{}] load_status -> {status:?}", self.tab_id);
+        }
         let is_loading = matches!(status, LoadStatus::Started | LoadStatus::HeadParsed);
         if let Some(meta) = self.shared.borrow_mut().get_mut(&self.tab_id) {
             meta.is_loading = is_loading;
@@ -297,6 +335,7 @@ impl WebViewDelegate for TabWebViewDelegate {
     fn notify_crashed(&self, _webview: WebView, reason: String, _backtrace: Option<String>) {
         if let Some(meta) = self.shared.borrow_mut().get_mut(&self.tab_id) {
             meta.is_loading = false;
+            meta.animating = false;
         }
         eprintln!("Rustium tab {} crashed: {reason}", self.tab_id);
         self.window.request_redraw();
@@ -315,6 +354,32 @@ impl WebViewDelegate for TabWebViewDelegate {
             meta.cursor = cursor;
         }
         self.window.request_redraw();
+    }
+
+    fn notify_input_event_handled(
+        &self,
+        _webview: WebView,
+        event_id: InputEventId,
+        result: InputEventResult,
+    ) {
+        if self.debug_web
+            && (result.contains(InputEventResult::DefaultPrevented)
+                || result.contains(InputEventResult::DispatchFailed))
+        {
+            eprintln!(
+                "[tab:{}] input_event {:?} handled -> default_prevented={} dispatch_failed={}",
+                self.tab_id,
+                event_id,
+                result.contains(InputEventResult::DefaultPrevented),
+                result.contains(InputEventResult::DispatchFailed),
+            );
+        }
+    }
+
+    fn show_console_message(&self, _webview: WebView, level: ConsoleLogLevel, message: String) {
+        if self.debug_web {
+            eprintln!("[tab:{} console:{level:?}] {message}", self.tab_id);
+        }
     }
 }
 
@@ -338,6 +403,10 @@ struct RunningState {
     chrome_dragging: bool,
     webpage_focused: bool,
     next_idle_tick: Instant,
+    next_active_tick: Instant,
+    active_scroll_until: Instant,
+    active_pump_until: Instant,
+    debug_web: bool,
     session_dirty: bool,
 }
 
@@ -378,6 +447,38 @@ impl RunningState {
             .active_tab()
             .map(|t| t.url == NEWTAB_URL)
             .unwrap_or(true)
+    }
+
+    fn active_tab_animating(&self) -> bool {
+        self.tab_manager
+            .active_tab_id()
+            .and_then(|id| self.shared_tabs.borrow().get(&id).map(|m| m.animating))
+            .unwrap_or(false)
+    }
+
+    fn bump_pump(&mut self, duration: Duration) {
+        let target = Instant::now() + duration;
+        if target > self.active_pump_until {
+            self.active_pump_until = target;
+        }
+    }
+
+    fn bump_scroll(&mut self, duration: Duration) {
+        let target = Instant::now() + duration;
+        if target > self.active_scroll_until {
+            self.active_scroll_until = target;
+        }
+        self.bump_pump(duration);
+    }
+
+    fn needs_fast_pump(&self, now: Instant) -> bool {
+        if self.active_tab_is_newtab() {
+            return false;
+        }
+        self.chrome.is_loading
+            || self.active_tab_animating()
+            || now < self.active_scroll_until
+            || now < self.active_pump_until
     }
 
     fn active_live(&self) -> Option<&LiveWebView> {
@@ -506,12 +607,14 @@ impl RunningState {
             tab_id,
             window: self.window.clone(),
             shared: self.shared_tabs.clone(),
+            debug_web: self.debug_web,
         });
         let wv = WebViewBuilder::new(servo, offscreen_context.clone())
             .url(url.clone())
             .hidpi_scale_factor(euclid::Scale::new(self.window.scale_factor() as f32))
             .delegate(delegate)
             .build();
+        wv.resize(safe_size);
         wv.show();
         self.live_webviews.insert(
             tab_id,
@@ -523,6 +626,7 @@ impl RunningState {
         self.tab_manager.mark_live(tab_id, now);
         self.engine.set_active_webview(wv.clone());
         self.enforce_live_cap();
+        self.bump_pump(NAV_PUMP_DURATION);
         self.engine.spin_event_loop();
         Some(wv)
     }
@@ -717,6 +821,9 @@ impl RunningState {
             }
         } else if let Some(wv) = self.ensure_live_webview(active_id, &url) {
             wv.set_focused(true);
+        }
+        if url_str != NEWTAB_URL {
+            self.bump_pump(NAV_PUMP_DURATION);
         }
         self.session_dirty = true;
         self.window.request_redraw();
@@ -1035,7 +1142,11 @@ impl RunningState {
             .viewport_output
             .values()
             .any(|v| v.repaint_delay.is_zero());
-        if wants_repaint || (self.chrome.is_loading && !is_newtab) {
+        let needs_web_repaint = !is_newtab
+            && (self.chrome.is_loading
+                || self.active_tab_animating()
+                || Instant::now() < self.active_scroll_until);
+        if wants_repaint || needs_web_repaint {
             self.window.request_redraw();
         }
 
@@ -1214,6 +1325,7 @@ impl RunningState {
 /// Top-level `winit` application handler for Rustium.
 pub struct BrowserApp {
     proxy: EventLoopProxy<BrowserEvent>,
+    launch_options: LaunchOptions,
     running: Option<RunningState>,
 }
 
@@ -1221,8 +1333,14 @@ impl BrowserApp {
     pub fn new(proxy: EventLoopProxy<BrowserEvent>) -> Self {
         Self {
             proxy,
+            launch_options: LaunchOptions::default(),
             running: None,
         }
+    }
+
+    pub fn with_launch_options(mut self, launch_options: LaunchOptions) -> Self {
+        self.launch_options = launch_options;
+        self
     }
 }
 
@@ -1381,7 +1499,11 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
         let waker = ServoWaker {
             proxy: self.proxy.clone(),
         };
-        if let Err(e) = engine.init_with_waker(&config, Box::new(waker)) {
+        if let Err(e) = engine.init_with_waker_and_debug(
+            &config,
+            Box::new(waker),
+            self.launch_options.debug_web,
+        ) {
             eprintln!("Failed to initialize ServoEngine: {e}");
             event_loop.exit();
             return;
@@ -1412,6 +1534,7 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
         );
         chrome.garuda_texture = garuda_texture;
 
+        let now = Instant::now();
         let mut state = RunningState {
             live_webviews: HashMap::new(),
             engine,
@@ -1424,17 +1547,23 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
             input_bridge: EguiInputBridge::new(),
             chrome,
             session_path,
-            start_instant: Instant::now(),
+            start_instant: now,
             cursor_pos_px: None,
             pointer_in_content: false,
             chrome_dragging: false,
             webpage_focused: false,
-            next_idle_tick: Instant::now() + IDLE_TICK_INTERVAL,
+            next_idle_tick: now + IDLE_TICK_INTERVAL,
+            next_active_tick: now + ACTIVE_TICK_INTERVAL,
+            active_scroll_until: now,
+            active_pump_until: now,
+            debug_web: self.launch_options.debug_web,
             session_dirty: false,
         };
 
         // Wake ONLY the active tab if it is a real webpage; `rustium://newtab` stays native.
-        if let Some(active_id) = state.tab_manager.active_tab_id() {
+        if let Some(initial_url) = self.launch_options.initial_url.clone() {
+            state.navigate_active(&initial_url);
+        } else if let Some(active_id) = state.tab_manager.active_tab_id() {
             state.activate_tab_by_id(active_id);
         }
         state.window.set_cursor(CursorIcon::Default);
@@ -1590,26 +1719,56 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
                             vp.y_from_top as f64,
                         ));
                     }
+                    state.bump_pump(INTERACTION_PUMP_DURATION);
+                    state.engine.spin_event_loop();
                     state.window.request_redraw();
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, phase, .. } => {
                 let is_newtab = state.active_tab_is_newtab();
                 let vp = state.content_viewport(state.window.inner_size());
-                let pos = state
-                    .cursor_pos_px
-                    .unwrap_or(PhysicalPosition::new(0.0, 0.0));
-                if !is_newtab && vp.contains(pos) {
-                    if let Some(wv) = state.active_webview() {
-                        let mods = state.input_bridge.winit_modifiers();
-                        wv.notify_input_event(servo_wheel_event(
-                            delta,
-                            pos,
-                            vp.x as f64,
-                            vp.y_from_top as f64,
-                            mods,
-                        ));
+                let pos = state.cursor_pos_px.or_else(|| {
+                    if !is_newtab && state.webpage_focused && vp.has_area {
+                        Some(PhysicalPosition::new(
+                            vp.x as f64 + vp.width as f64 * 0.5,
+                            vp.y_from_top as f64 + vp.height as f64 * 0.5,
+                        ))
+                    } else {
+                        None
                     }
+                });
+                let in_webpage = !is_newtab
+                    && pos.map(|p| vp.contains(p)).unwrap_or(false)
+                    && !state.chrome_dragging;
+
+                if in_webpage {
+                    let target_pos = pos.unwrap_or(PhysicalPosition::new(
+                        vp.x as f64 + vp.width as f64 * 0.5,
+                        vp.y_from_top as f64 + vp.height as f64 * 0.5,
+                    ));
+                    if should_forward_wheel_to_servo(delta, phase) {
+                        if let Some(wv) = state.active_webview() {
+                            let mods = state.input_bridge.winit_modifiers();
+                            if state.debug_web {
+                                eprintln!(
+                                    "[wheel] delta={delta:?} phase={phase:?} vp_pos=({:.1},{:.1})",
+                                    target_pos.x - vp.x as f64,
+                                    target_pos.y - vp.y_from_top as f64,
+                                );
+                            }
+                            wv.notify_input_event(servo_wheel_event(
+                                delta,
+                                target_pos,
+                                vp.x as f64,
+                                vp.y_from_top as f64,
+                                mods,
+                            ));
+                        }
+                    }
+                    // Keep Servo spinning and repainting smoothly for wheel & trackpad inertia.
+                    state.bump_scroll(SCROLL_PUMP_DURATION);
+                    state.engine.spin_event_loop();
+                    state.window.request_redraw();
                 } else {
                     state
                         .input_bridge
@@ -1638,6 +1797,9 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
                     state.window.request_redraw();
                 } else if let Some(wv) = state.active_webview() {
                     wv.notify_input_event(servo_keyboard_event(&event, mods));
+                    state.bump_pump(INTERACTION_PUMP_DURATION);
+                    state.engine.spin_event_loop();
+                    state.window.request_redraw();
                 }
             }
             WindowEvent::Ime(ime) => {
@@ -1653,6 +1815,9 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
                 } else if let Some(wv) = state.active_webview() {
                     if let Ime::Commit(text) = ime {
                         wv.notify_input_event(InputEvent::Ime(ImeEvent::Commit(text)));
+                        state.bump_pump(INTERACTION_PUMP_DURATION);
+                        state.engine.spin_event_loop();
+                        state.window.request_redraw();
                     }
                 }
             }
@@ -1666,6 +1831,8 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
         };
 
         let now = Instant::now();
+        let is_newtab = state.active_tab_is_newtab();
+
         if now >= state.next_idle_tick {
             state.chrome.maybe_refresh_ram();
             state.suspend_idle_tabs();
@@ -1675,6 +1842,71 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
             state.next_idle_tick = now + IDLE_TICK_INTERVAL;
             state.window.request_redraw();
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(state.next_idle_tick));
+
+        if state.needs_fast_pump(now) {
+            if now >= state.next_active_tick {
+                state.engine.spin_event_loop();
+                state.sync_chrome_from_active_tab(false);
+                state.next_active_tick = now + ACTIVE_TICK_INTERVAL;
+                state.window.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                state.next_active_tick.min(state.next_idle_tick),
+            ));
+        } else if !is_newtab {
+            if now >= state.next_active_tick {
+                state.engine.spin_event_loop();
+                state.sync_chrome_from_active_tab(false);
+                state.next_active_tick = now + LIVE_IDLE_TICK_INTERVAL;
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                state.next_active_tick.min(state.next_idle_tick),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(state.next_idle_tick));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContentViewport;
+    use crate::theme::{ThemeMode, SETTINGS_WIDTH, SIDEBAR_WIDTH, TOP_CHROME_HEIGHT};
+    use winit::dpi::{PhysicalPosition, PhysicalSize};
+
+    #[test]
+    fn test_content_viewport_unclipped_at_2x() {
+        let win = PhysicalSize::new(2560, 1600);
+        let scale = 2.0;
+
+        let both_closed = ContentViewport::compute(win, scale, false, false);
+        assert_eq!(both_closed.x, 0);
+        assert_eq!(both_closed.y_from_top, (TOP_CHROME_HEIGHT * 2.0) as u32);
+        assert_eq!(both_closed.width, 2560);
+        assert_eq!(both_closed.height, 1600 - (TOP_CHROME_HEIGHT * 2.0) as u32);
+        assert!(both_closed.has_area);
+
+        let both_open = ContentViewport::compute(win, scale, true, true);
+        let left_px = (SIDEBAR_WIDTH * 2.0) as u32;
+        let right_px = (SETTINGS_WIDTH * 2.0) as u32;
+        let top_px = (TOP_CHROME_HEIGHT * 2.0) as u32;
+        assert_eq!(both_open.x, left_px);
+        assert_eq!(both_open.y_from_top, top_px);
+        assert_eq!(both_open.width, 2560 - left_px - right_px);
+        assert_eq!(both_open.height, 1600 - top_px);
+
+        // Edge points: chrome/sidebar/settings are excluded from webpage wheel hit area.
+        assert!(!both_open.contains(PhysicalPosition::new(left_px as f64 - 1.0, 400.0)));
+        assert!(!both_open.contains(PhysicalPosition::new(400.0, top_px as f64 - 1.0)));
+        assert!(!both_open.contains(PhysicalPosition::new((2560 - right_px) as f64, 400.0)));
+        assert!(both_open.contains(PhysicalPosition::new(left_px as f64 + 10.0, top_px as f64 + 10.0)));
+    }
+
+    #[test]
+    fn test_gl_clear_color_is_opaque() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let clear = mode.palette().clear_color_gl();
+            assert_eq!(clear[3], 1.0);
+        }
     }
 }

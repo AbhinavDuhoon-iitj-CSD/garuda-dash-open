@@ -15,7 +15,10 @@ use crate::BrowserEngine;
 use browser_core::{BrowserConfig, BrowserError, Result};
 use crossbeam_channel::{unbounded, Sender};
 use embedder_traits::EventLoopWaker;
-use servo::{Servo, ServoBuilder, WebView, WebViewBuilder, WebViewDelegate};
+use servo::{
+    ConsoleLogLevel, PrefValue, Preferences, Servo, ServoBuilder, ServoDelegate, ServoError,
+    WebView, WebViewBuilder, WebViewDelegate,
+};
 use std::rc::Rc;
 use std::sync::Once;
 use url::Url;
@@ -100,6 +103,53 @@ impl WebViewHandle {
     }
 }
 
+/// Clean modern desktop User-Agent matching the host OS so sites like YouTube
+/// do not serve broken legacy shells on Servo's default UA token.
+pub fn default_desktop_user_agent() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0"
+    } else if cfg!(target_os = "windows") {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0"
+    } else {
+        "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0"
+    }
+}
+
+/// Build Servo 0.9.0 preferences tuned for modern web apps while remaining
+/// conservative with experimental/unimplemented flags.
+fn build_servo_preferences(config: &BrowserConfig) -> Preferences {
+    let mut prefs = Preferences::default();
+    let ua = config.user_agent.trim();
+    prefs.user_agent = if ua.is_empty() {
+        default_desktop_user_agent().to_string()
+    } else {
+        ua.to_string()
+    };
+    // Enable modern DOM/CSS capabilities implemented in Servo 0.9.0 that SPAs
+    // like YouTube rely on for lazy layout, shadow stylesheets, and sizing.
+    prefs.dom_intersection_observer_enabled = true;
+    prefs.dom_adoptedstylesheet_enabled = true;
+    prefs.layout_css_aspect_ratio_enabled = true;
+    prefs.shell_background_color_rgba = [1.0, 1.0, 1.0, 1.0];
+    prefs
+}
+
+struct DiagnosticServoDelegate {
+    debug_web: bool,
+}
+
+impl ServoDelegate for DiagnosticServoDelegate {
+    fn notify_error(&self, error: ServoError) {
+        eprintln!("Rustium Servo error: {error:?}");
+    }
+
+    fn show_console_message(&self, level: ConsoleLogLevel, message: String) {
+        if self.debug_web {
+            eprintln!("[servo:{level:?}] {message}");
+        }
+    }
+}
+
 /// Real Servo engine implementation.
 pub struct ServoEngine {
     servo: Option<ServoHandle>,
@@ -134,6 +184,16 @@ impl ServoEngine {
         config: &BrowserConfig,
         waker: Box<dyn EventLoopWaker>,
     ) -> Result<()> {
+        self.init_with_waker_and_debug(config, waker, false)
+    }
+
+    /// Initialize Servo with a custom [`EventLoopWaker`] and optional web diagnostics logging.
+    pub fn init_with_waker_and_debug(
+        &mut self,
+        config: &BrowserConfig,
+        waker: Box<dyn EventLoopWaker>,
+        debug_web: bool,
+    ) -> Result<()> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let home = if config.home_url.is_empty() {
@@ -144,13 +204,28 @@ impl ServoEngine {
         let url = Url::parse(&home).map_err(BrowserError::UrlParse)?;
         self.current_url = Some(url);
 
-        let servo = ServoBuilder::default().event_loop_waker(waker).build();
+        let prefs = build_servo_preferences(config);
+        if debug_web {
+            eprintln!("[rustium] Servo 0.9.0 UA: {}", prefs.user_agent);
+        }
+        let servo = ServoBuilder::default()
+            .preferences(prefs)
+            .event_loop_waker(waker)
+            .build();
+        servo.set_delegate(Rc::new(DiagnosticServoDelegate { debug_web }));
         LOGGING_INIT.call_once(|| {
             servo.setup_logging();
         });
 
         self.servo = Some(ServoHandle(Box::into_raw(Box::new(servo))));
         Ok(())
+    }
+
+    /// Update a Servo preference at runtime.
+    pub fn set_preference(&self, name: &str, value: PrefValue) {
+        if let Some(s) = &self.servo {
+            s.as_ref().set_preference(name, value);
+        }
     }
 
     /// Return a reference to the underlying [`Servo`] instance if initialized.

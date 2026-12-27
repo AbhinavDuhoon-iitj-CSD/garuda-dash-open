@@ -1,4 +1,4 @@
-//! SwiftUI-inspired macOS/cross-OS glassmorphism browser chrome.
+//! Garuda Linux Dragonized translucent browser chrome across macOS, Linux, and Windows.
 
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
@@ -11,6 +11,7 @@ use egui::{
 };
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
+use crate::icons;
 use crate::newtab::{self, PinEditorState, SearchEngine, NEWTAB_URL};
 use crate::theme::{
     self, ThemeMode, ThemePalette, MACOS_TRAFFIC_LIGHT_PAD, NAV_BAR_HEIGHT, SETTINGS_WIDTH,
@@ -73,6 +74,8 @@ pub struct ChromeState {
     pub pins: Vec<SessionPin>,
     pub pin_editor: PinEditorState,
     pub garuda_texture: Option<TextureHandle>,
+    pub backdrop_dark: Option<TextureHandle>,
+    pub backdrop_light: Option<TextureHandle>,
     ram_mb: u64,
     last_ram_refresh: Option<Instant>,
     pid: Pid,
@@ -109,6 +112,8 @@ impl ChromeState {
             pins,
             pin_editor: PinEditorState::default(),
             garuda_texture: None,
+            backdrop_dark: None,
+            backdrop_light: None,
             ram_mb,
             last_ram_refresh: Some(Instant::now()),
             pid,
@@ -118,6 +123,31 @@ impl ChromeState {
 
     pub fn palette(&self) -> ThemePalette {
         self.theme_mode.palette()
+    }
+
+    pub fn active_backdrop(&self) -> Option<&TextureHandle> {
+        match self.theme_mode {
+            ThemeMode::Dark => self.backdrop_dark.as_ref(),
+            ThemeMode::Light => self.backdrop_light.as_ref(),
+        }
+    }
+
+    /// Ensure the cached smooth dithered backdrop texture for the active theme exists.
+    /// Generated at most once per theme (zero per-frame CPU cost).
+    pub fn ensure_backdrop(&mut self, ctx: &egui::Context) {
+        let mode = self.theme_mode;
+        let slot = match mode {
+            ThemeMode::Dark => &mut self.backdrop_dark,
+            ThemeMode::Light => &mut self.backdrop_light,
+        };
+        if slot.is_none() {
+            let name = match mode {
+                ThemeMode::Dark => "garuda-backdrop-dark",
+                ThemeMode::Light => "garuda-backdrop-light",
+            };
+            let image = icons::generate_backdrop_image(mode);
+            *slot = Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR));
+        }
     }
 
     pub fn any_text_has_focus(&self) -> bool {
@@ -188,6 +218,10 @@ pub struct DiagnosticsInfo {
 
 /// Draw top chrome, collapsible left pins rail, optional right settings inspector,
 /// and (when active tab is `rustium://newtab`) the native New Tab page.
+///
+/// Every translucent smoky-glass panel paints its UV slice of the cached smooth
+/// atmospheric backdrop behind it so glass depth reads cleanly while `surfman`'s
+/// main framebuffer stays 100% opaque.
 pub fn draw_ui(
     ctx: &egui::Context,
     tab_manager: &TabManager,
@@ -198,6 +232,9 @@ pub fn draw_ui(
     let mut actions = Vec::new();
     let palette = state.palette();
     state.maybe_refresh_ram();
+    state.ensure_backdrop(ctx);
+    let screen_rect = ctx.screen_rect();
+    let backdrop = state.active_backdrop().cloned();
 
     // Row 1: Tab strip (`38px` macOS aligned with traffic lights, `34px` Linux/Windows)
     let tab_v_pad = (TAB_BAR_HEIGHT - 26.0) * 0.5;
@@ -206,10 +243,19 @@ pub fn draw_ui(
         .show_separator_line(false)
         .frame(
             Frame::none()
-                .fill(palette.chrome_bg)
+                .fill(Color32::TRANSPARENT)
                 .inner_margin(Margin::symmetric(8.0, tab_v_pad)),
         )
         .show(ctx, |ui| {
+            let full = ui.max_rect().expand2(Vec2::new(8.0, tab_v_pad));
+            icons::paint_backdrop_slice(
+                ui.painter(),
+                backdrop.as_ref(),
+                full,
+                screen_rect,
+                palette.canvas_bg,
+            );
+            ui.painter().rect_filled(full, Rounding::ZERO, palette.chrome_bg);
             draw_tab_bar(ui, tab_manager, state, palette, &mut actions);
         });
 
@@ -219,16 +265,25 @@ pub fn draw_ui(
         .show_separator_line(false)
         .frame(
             Frame::none()
-                .fill(palette.chrome_bg)
+                .fill(Color32::TRANSPARENT)
                 .inner_margin(Margin::symmetric(8.0, 6.0)),
         )
         .show(ctx, |ui| {
             let panel_rect = ui.max_rect();
+            let full = panel_rect.expand2(Vec2::new(8.0, 6.0));
+            icons::paint_backdrop_slice(
+                ui.painter(),
+                backdrop.as_ref(),
+                full,
+                screen_rect,
+                palette.canvas_bg,
+            );
+            ui.painter().rect_filled(full, Rounding::ZERO, palette.chrome_bg);
             draw_nav_bar(ui, state, is_newtab, palette, &mut actions);
 
-            let y = panel_rect.bottom() + 6.0;
-            let full_left = panel_rect.left() - 8.0;
-            let full_right = panel_rect.right() + 8.0;
+            let y = full.bottom();
+            let full_left = full.left();
+            let full_right = full.right();
             let painter = ui.painter();
             painter.line_segment(
                 [Pos2::new(full_left, y - 0.5), Pos2::new(full_right, y - 0.5)],
@@ -236,28 +291,24 @@ pub fn draw_ui(
             );
             if state.is_loading && !is_newtab {
                 let t = (ui.input(|i| i.time) as f32 * 0.95).fract();
-                let bar_w = (full_right - full_left) * 0.26;
+                let bar_w = (full_right - full_left) * 0.28;
                 let start = full_left + (full_right - full_left + bar_w) * t - bar_w;
                 let cl = start.max(full_left);
                 let cr = (start + bar_w).min(full_right);
                 if cr > cl {
-                    let mid = (cl + cr) * 0.5;
-                    painter.rect_filled(
-                        Rect::from_min_max(Pos2::new(cl, y - 2.0), Pos2::new(mid, y)),
-                        Rounding::ZERO,
+                    theme::paint_horizontal_gradient_pill(
+                        painter,
+                        Rect::from_min_max(Pos2::new(cl, y - 2.0), Pos2::new(cr, y)),
+                        1.0,
                         palette.cyan,
-                    );
-                    painter.rect_filled(
-                        Rect::from_min_max(Pos2::new(mid, y - 2.0), Pos2::new(cr, y)),
-                        Rounding::ZERO,
-                        palette.ember,
+                        palette.accent_magenta,
                     );
                 }
                 ctx.request_repaint();
             }
         });
 
-    // Collapsible Left Pins Rail (`48px`, unified `#181B28` chrome surface; no duplicate settings button)
+    // Collapsible Left Dock Rail (`48px`, translucent smoky glass + BeautyLine icons)
     if state.sidebar_visible {
         egui::SidePanel::left("garuda_sidebar")
             .exact_width(SIDEBAR_WIDTH)
@@ -265,15 +316,24 @@ pub fn draw_ui(
             .show_separator_line(false)
             .frame(
                 Frame::none()
-                    .fill(palette.chrome_bg)
-                    .inner_margin(Margin::symmetric(7.0, 10.0)),
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin::symmetric(6.0, 10.0)),
             )
             .show(ctx, |ui| {
                 let panel_rect = ui.max_rect();
+                let full = panel_rect.expand2(Vec2::new(6.0, 10.0));
+                icons::paint_backdrop_slice(
+                    ui.painter(),
+                    backdrop.as_ref(),
+                    full,
+                    screen_rect,
+                    palette.canvas_bg,
+                );
+                ui.painter().rect_filled(full, Rounding::ZERO, palette.chrome_bg);
                 ui.painter().line_segment(
                     [
-                        Pos2::new(panel_rect.right() + 7.0, panel_rect.top() - 10.0),
-                        Pos2::new(panel_rect.right() + 7.0, panel_rect.bottom() + 10.0),
+                        Pos2::new(full.right() - 0.5, full.top()),
+                        Pos2::new(full.right() - 0.5, full.bottom()),
                     ],
                     Stroke::new(1.0_f32, palette.divider),
                 );
@@ -281,7 +341,7 @@ pub fn draw_ui(
             });
     }
 
-    // Non-blocking Right Settings Inspector (`280px`, unified `#181B28` chrome surface)
+    // Non-blocking Right Settings Inspector (`280px`, translucent smoky glass)
     if state.settings_open {
         egui::SidePanel::right("garuda_settings")
             .exact_width(SETTINGS_WIDTH)
@@ -289,15 +349,24 @@ pub fn draw_ui(
             .show_separator_line(false)
             .frame(
                 Frame::none()
-                    .fill(palette.chrome_bg)
+                    .fill(Color32::TRANSPARENT)
                     .inner_margin(Margin::symmetric(16.0, 16.0)),
             )
             .show(ctx, |ui| {
                 let panel_rect = ui.max_rect();
+                let full = panel_rect.expand2(Vec2::new(16.0, 16.0));
+                icons::paint_backdrop_slice(
+                    ui.painter(),
+                    backdrop.as_ref(),
+                    full,
+                    screen_rect,
+                    palette.canvas_bg,
+                );
+                ui.painter().rect_filled(full, Rounding::ZERO, palette.chrome_bg);
                 ui.painter().line_segment(
                     [
-                        Pos2::new(panel_rect.left() - 16.0, panel_rect.top() - 16.0),
-                        Pos2::new(panel_rect.left() - 16.0, panel_rect.bottom() + 16.0),
+                        Pos2::new(full.left() + 0.5, full.top()),
+                        Pos2::new(full.left() + 0.5, full.bottom()),
                     ],
                     Stroke::new(1.0_f32, palette.divider),
                 );
@@ -310,6 +379,7 @@ pub fn draw_ui(
             ctx,
             palette,
             state.garuda_texture.as_ref(),
+            backdrop.as_ref(),
             &mut state.newtab_search_text,
             &mut state.newtab_search_has_focus,
             &mut state.request_focus_newtab_search,
@@ -414,15 +484,21 @@ fn draw_tab_bar(
                     pill_rect,
                     9.0,
                     palette.glass_rest,
-                    Stroke::new(1.0_f32, palette.hairline),
+                    Stroke::new(1.0_f32, palette.hairline_hover),
                     palette.top_catchlight,
                     0.35,
                 );
-                // Solid 6px Dragon Ember dot for active tab
-                painter.circle_filled(
-                    Pos2::new(pill_rect.left() + 10.0, pill_rect.center().y),
-                    3.0,
-                    palette.ember,
+                // Crisp subtle bottom magenta-to-cyan Garuda accent bar
+                let bar_rect = Rect::from_min_max(
+                    Pos2::new(pill_rect.left() + 12.0, pill_rect.bottom() - 2.0),
+                    Pos2::new(pill_rect.right() - 12.0, pill_rect.bottom() - 0.5),
+                );
+                theme::paint_horizontal_gradient_pill(
+                    painter,
+                    bar_rect,
+                    0.75,
+                    palette.accent_magenta,
+                    palette.cyan,
                 );
             } else {
                 if any_hover {
@@ -442,10 +518,10 @@ fn draw_tab_bar(
                 }
             }
 
-            let text_left = if is_active || is_sleeping {
+            let text_left = if is_sleeping {
                 pill_rect.left() + 19.0
             } else {
-                pill_rect.left() + 10.0
+                pill_rect.left() + 11.0
             };
 
             let show_close = is_active || any_hover;
@@ -599,7 +675,7 @@ fn draw_nav_bar(
         ui.painter().rect_filled(
             omni_rect.expand(2.5),
             Rounding::same(16.5),
-            palette.ember_halo,
+            palette.accent_halo,
         );
     }
 
@@ -688,7 +764,7 @@ fn draw_nav_bar(
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
                 let star_color = if is_pinned {
-                    palette.ember
+                    palette.accent_magenta
                 } else if star_resp.hovered() {
                     palette.cyan
                 } else {
@@ -728,7 +804,7 @@ fn draw_nav_bar(
             let dot_color = if state.ram_mb < 250 {
                 palette.status_positive
             } else if state.ram_mb <= 500 {
-                palette.ember
+                palette.status_warning
             } else {
                 palette.status_negative
             };
@@ -769,40 +845,19 @@ fn draw_sidebar(
         ui.spacing_mut().item_spacing.y = 8.0;
 
         for pin in pins {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
             let hovered = resp.hovered();
             if hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            let base_fill = theme::pin_tint(&pin.url, palette);
-            let fill = if hovered {
-                theme::lerp_color(base_fill, Color32::WHITE, if palette.is_dark { 0.08 } else { 0.35 })
-            } else {
-                base_fill
-            };
-            let stroke = Stroke::new(
-                1.0_f32,
-                if hovered {
-                    palette.hairline_hover
-                } else {
-                    palette.hairline
-                },
-            );
-            theme::paint_glass_surface(
+            icons::paint_beauty_pin_icon(
                 ui.painter(),
-                rect,
-                17.0,
-                fill,
-                stroke,
-                palette.top_catchlight,
-                if hovered { 0.65 } else { 0.25 },
-            );
-            ui.painter().text(
                 rect.center(),
-                Align2::CENTER_CENTER,
-                newtab::monogram(&pin.title),
-                FontId::proportional(11.5),
-                palette.text_primary,
+                36.0,
+                &pin.url,
+                &pin.title,
+                hovered,
+                palette,
             );
             if resp.on_hover_text(&pin.title).clicked() {
                 actions.push(ChromeAction::Navigate(pin.url.clone()));
@@ -851,7 +906,7 @@ fn draw_settings_inspector(
     ui.add_space(6.0);
     let theme_idx = usize::from(state.theme_mode == ThemeMode::Light);
     if let Some(next) =
-        segmented_control(ui, &["Garuda Glass", "Clean Light"], theme_idx, palette, "seg_theme")
+        segmented_control(ui, &["Dragonized", "Frost Light"], theme_idx, palette, "seg_theme")
     {
         let mode = if next == 0 {
             ThemeMode::Dark
@@ -986,15 +1041,33 @@ fn segmented_control(
 
         let is_selected = i == selected;
         if is_selected {
-            theme::paint_glass_surface(
-                ui.painter(),
+            let (gl, gr) = if palette.is_dark {
+                (
+                    theme::lerp_color(palette.accent_magenta, palette.glass_hover, 0.56),
+                    theme::lerp_color(palette.accent_violet, palette.glass_hover, 0.56),
+                )
+            } else {
+                (
+                    theme::lerp_color(palette.accent_magenta, Color32::WHITE, 0.78),
+                    theme::lerp_color(palette.accent_violet, Color32::WHITE, 0.78),
+                )
+            };
+            theme::paint_horizontal_gradient_pill(ui.painter(), seg_rect, 7.0, gl, gr);
+            ui.painter().rect_stroke(
                 seg_rect,
-                7.0,
-                palette.glass_hover,
+                Rounding::same(7.0),
                 Stroke::new(1.0_f32, palette.hairline_hover),
-                palette.top_catchlight,
-                0.35,
             );
+            let inset = 4.5_f32;
+            if seg_rect.width() > inset * 2.0 + 4.0 {
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(seg_rect.left() + inset, seg_rect.top() + 0.75),
+                        Pos2::new(seg_rect.right() - inset, seg_rect.top() + 0.75),
+                    ],
+                    Stroke::new(1.0_f32, palette.top_catchlight),
+                );
+            }
         } else if hovered {
             ui.painter().rect_filled(
                 seg_rect,

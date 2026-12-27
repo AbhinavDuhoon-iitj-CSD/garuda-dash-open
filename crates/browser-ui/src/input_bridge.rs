@@ -14,7 +14,9 @@ use servo::{
 };
 use url::Url;
 use winit::dpi::PhysicalPosition;
-use winit::event::{ElementState, Ime, KeyEvent, MouseButton as WinitMouseButton, MouseScrollDelta};
+use winit::event::{
+    ElementState, Ime, KeyEvent, MouseButton as WinitMouseButton, MouseScrollDelta, TouchPhase,
+};
 use winit::keyboard::{Key as WinitKey, KeyCode, KeyLocation, ModifiersState, NamedKey as WinitNamedKey, PhysicalKey};
 use winit::window::CursorIcon as WinitCursorIcon;
 
@@ -319,6 +321,17 @@ pub fn servo_mouse_button_event(
     ))
 }
 
+/// Whether a `MouseWheel` event carries non-zero scroll movement that should be
+/// forwarded to Servo. Zero-delta `Ended`/`Cancelled` trackpad events are skipped
+/// to avoid redundant IPC and hit tests while keeping the scroll pump warm.
+pub fn should_forward_wheel_to_servo(delta: MouseScrollDelta, phase: TouchPhase) -> bool {
+    let non_zero = match delta {
+        MouseScrollDelta::LineDelta(x, y) => x.abs() > f32::EPSILON || y.abs() > f32::EPSILON,
+        MouseScrollDelta::PixelDelta(d) => d.x.abs() > f64::EPSILON || d.y.abs() > f64::EPSILON,
+    };
+    non_zero || matches!(phase, TouchPhase::Moved)
+}
+
 pub fn servo_wheel_event(
     delta: MouseScrollDelta,
     pos_px: PhysicalPosition<f64>,
@@ -327,7 +340,9 @@ pub fn servo_wheel_event(
     modifiers: ModifiersState,
 ) -> InputEvent {
     let (dx, dy, mode) = match delta {
-        MouseScrollDelta::LineDelta(x, y) => ((x * 76.0) as f64, (y * 76.0) as f64, WheelMode::DeltaLine),
+        MouseScrollDelta::LineDelta(x, y) => {
+            ((x * 76.0) as f64, (y * 76.0) as f64, WheelMode::DeltaLine)
+        }
         MouseScrollDelta::PixelDelta(d) => (d.x, d.y, WheelMode::DeltaPixel),
     };
     InputEvent::Wheel(WheelEvent::new(
@@ -627,8 +642,15 @@ fn winit_code_to_servo(code: KeyCode) -> Code {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_navigation_target;
+    use super::{
+        content_point, normalize_navigation_target, servo_wheel_event,
+        should_forward_wheel_to_servo,
+    };
     use crate::newtab::{SearchEngine, NEWTAB_URL};
+    use servo::{InputEvent, WheelMode};
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{MouseScrollDelta, TouchPhase};
+    use winit::keyboard::ModifiersState;
 
     #[test]
     fn test_normalize_navigation_target() {
@@ -660,5 +682,68 @@ mod tests {
             normalize_navigation_target("pure rust browser", SearchEngine::Google).as_str(),
             "https://www.google.com/search?q=pure+rust+browser"
         );
+    }
+
+    #[test]
+    fn test_content_point_subtracts_chrome_and_clamps() {
+        let p = content_point(PhysicalPosition::new(200.0, 300.0), 96.0, 156.0);
+        assert_eq!(p.x, 104.0);
+        assert_eq!(p.y, 144.0);
+
+        let clamped = content_point(PhysicalPosition::new(10.0, 20.0), 96.0, 156.0);
+        assert_eq!(clamped.x, 0.0);
+        assert_eq!(clamped.y, 0.0);
+    }
+
+    #[test]
+    fn test_servo_wheel_event_pixel_and_line_modes() {
+        let pos = PhysicalPosition::new(300.0, 400.0);
+        let pixel_ev = servo_wheel_event(
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(4.0, -28.0)),
+            pos,
+            96.0,
+            156.0,
+            ModifiersState::empty(),
+        );
+        match pixel_ev {
+            InputEvent::Wheel(w) => {
+                assert_eq!(w.delta.x, 4.0);
+                assert_eq!(w.delta.y, -28.0);
+                assert_eq!(w.delta.mode, WheelMode::DeltaPixel);
+            }
+            _ => panic!("expected wheel event"),
+        }
+
+        let line_ev = servo_wheel_event(
+            MouseScrollDelta::LineDelta(0.0, -2.0),
+            pos,
+            96.0,
+            156.0,
+            ModifiersState::empty(),
+        );
+        match line_ev {
+            InputEvent::Wheel(w) => {
+                assert_eq!(w.delta.x, 0.0);
+                assert_eq!(w.delta.y, -152.0);
+                assert_eq!(w.delta.mode, WheelMode::DeltaLine);
+            }
+            _ => panic!("expected wheel event"),
+        }
+    }
+
+    #[test]
+    fn test_should_forward_wheel_filters_empty_end_events() {
+        assert!(!should_forward_wheel_to_servo(
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)),
+            TouchPhase::Ended
+        ));
+        assert!(should_forward_wheel_to_servo(
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -12.0)),
+            TouchPhase::Moved
+        ));
+        assert!(should_forward_wheel_to_servo(
+            MouseScrollDelta::LineDelta(0.0, -1.0),
+            TouchPhase::Moved
+        ));
     }
 }

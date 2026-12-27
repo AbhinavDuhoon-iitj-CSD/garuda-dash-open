@@ -1,5 +1,5 @@
-//! SwiftUI-inspired 3-tier frosted glass material system (Garuda Glass Dark + Clean Light),
-//! cross-OS chrome metrics, and embedded Garuda logo loader.
+//! Garuda Linux Dragonized Translucent + Garuda Frost Light material system,
+//! cross-OS chrome metrics, gradient primitives, and embedded Garuda logo loader.
 
 use browser_tabs::session::SessionTheme;
 use egui::{Color32, Pos2, Rect, Rounding, Stroke, Vec2};
@@ -23,8 +23,8 @@ impl ThemeMode {
 
     pub fn palette(self) -> ThemePalette {
         match self {
-            Self::Dark => ThemePalette::garuda_glass_dark(),
-            Self::Light => ThemePalette::clean_light(),
+            Self::Dark => ThemePalette::garuda_dragonized_translucent(),
+            Self::Light => ThemePalette::garuda_frost_light(),
         }
     }
 
@@ -50,10 +50,12 @@ impl ThemeMode {
     }
 }
 
-/// Complete WCAG AA palette with strict 95/5 neutral-to-accent discipline.
+/// Garuda Linux Dragonized translucent palette with disciplined accent tokens.
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
+    /// Opaque base color matching the atmospheric wallpaper (`surfman` clear color).
     pub canvas_bg: Color32,
+    /// Translucent smoky-glass chrome shell layered over the atmospheric backdrop.
     pub chrome_bg: Color32,
     pub glass_rest: Color32,
     pub glass_hover: Color32,
@@ -63,90 +65,103 @@ pub struct ThemePalette {
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_disabled: Color32,
-    /// Dragon Ember `#FF6A00` (dark) / `#EF5D00` (light) — Search CTA, active tab dot, soft halo.
-    pub ember: Color32,
-    pub ember_label: Color32,
-    pub ember_halo: Color32,
-    /// Cyan `#00C1E4` (dark) / `#008FB0` (light) — links, focus cues, uppercase labels.
+    /// Garuda Sweet Magenta-Violet (`#C50ED2` dark / `#B80EC4` light).
+    pub accent_magenta: Color32,
+    /// Paired Violet for horizontal accent gradients (`#8B5CF6` dark / `#7C3AED` light).
+    pub accent_violet: Color32,
+    pub accent_label: Color32,
+    pub accent_halo: Color32,
+    /// Garuda Cyan (`#00D4FF` dark / `#0099CC` light) — focus, links, section labels.
     pub cyan: Color32,
+    /// Mint (`#38EF7D` dark / `#059669` light) — healthy / low RAM / HTTPS lock.
     pub status_positive: Color32,
+    /// Amber (`#FF8A2B` dark / `#EA580C` light) — medium RAM / Rust highlight.
+    pub status_warning: Color32,
+    /// Rose (`#FF3864` dark / `#E11D48` light) — high RAM / close hover.
     pub status_negative: Color32,
     pub hairline: Color32,
     pub hairline_hover: Color32,
     pub divider: Color32,
     pub top_catchlight: Color32,
-    pub glow_warm: Color32,
-    pub glow_cool: Color32,
     pub is_dark: bool,
 }
 
 impl ThemePalette {
-    pub fn garuda_glass_dark() -> Self {
-        let canvas = Color32::from_rgb(0x16, 0x19, 0x25);
-        let chrome = Color32::from_rgb(0x18, 0x1B, 0x28);
+    /// Authentic Garuda Dragonized Translucent (Default — lighter, airy smoky-glass).
+    pub fn garuda_dragonized_translucent() -> Self {
         Self {
-            canvas_bg: canvas,
-            chrome_bg: chrome,
-            glass_rest: lerp_color(chrome, Color32::WHITE, 0.055),
-            glass_hover: lerp_color(chrome, Color32::WHITE, 0.09),
-            glass_floating: lerp_color(canvas, Color32::WHITE, 0.065),
-            recessed_bg: lerp_color(chrome, Color32::BLACK, 0.30),
-            popover_bg: Color32::from_rgb(0x35, 0x39, 0x45),
-            text_primary: Color32::from_rgb(0xF3, 0xF4, 0xF6),
-            text_secondary: Color32::from_rgb(0x9A, 0xA1, 0xAD),
-            text_disabled: Color32::from_rgb(0x66, 0x6A, 0x73),
-            ember: Color32::from_rgb(0xFF, 0x6A, 0x00),
-            ember_label: Color32::from_rgb(0xFF, 0xF7, 0xF2),
-            ember_halo: Color32::from_rgba_unmultiplied(0xFF, 0x6A, 0x00, 46),
-            cyan: Color32::from_rgb(0x00, 0xC1, 0xE4),
-            status_positive: Color32::from_rgb(0x71, 0xF7, 0x9F),
-            status_negative: Color32::from_rgb(0xED, 0x25, 0x4E),
-            hairline: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-            hairline_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-            divider: Color32::from_rgba_unmultiplied(255, 255, 255, 15),
-            top_catchlight: Color32::from_rgba_unmultiplied(255, 255, 255, 51),
-            glow_warm: Color32::from_rgba_unmultiplied(0xFF, 0x6A, 0x00, 14),
-            glow_cool: Color32::from_rgba_unmultiplied(0x00, 0xC1, 0xE4, 16),
+            canvas_bg: Color32::from_rgb(0x1C, 0x1E, 0x30),
+            // rgba(26, 28, 44, 0.78)
+            chrome_bg: Color32::from_rgba_unmultiplied(26, 28, 44, 199),
+            // rgba(38, 42, 66, 0.62)
+            glass_rest: Color32::from_rgba_unmultiplied(38, 42, 66, 158),
+            // rgba(52, 57, 88, 0.74)
+            glass_hover: Color32::from_rgba_unmultiplied(52, 57, 88, 189),
+            // Floating capsule / cards over atmospheric mesh
+            glass_floating: Color32::from_rgba_unmultiplied(38, 42, 66, 178),
+            recessed_bg: Color32::from_rgba_unmultiplied(18, 20, 34, 138),
+            popover_bg: Color32::from_rgba_unmultiplied(30, 33, 52, 236),
+            text_primary: Color32::from_rgb(0xF2, 0xF4, 0xFA),
+            text_secondary: Color32::from_rgb(0xA9, 0xB1, 0xC6),
+            text_disabled: Color32::from_rgb(0x6E, 0x76, 0x8E),
+            accent_magenta: Color32::from_rgb(0xC5, 0x0E, 0xD2),
+            accent_violet: Color32::from_rgb(0x8B, 0x5C, 0xF6),
+            accent_label: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            accent_halo: Color32::from_rgba_unmultiplied(0xC5, 0x0E, 0xD2, 42),
+            cyan: Color32::from_rgb(0x00, 0xD4, 0xFF),
+            status_positive: Color32::from_rgb(0x38, 0xEF, 0x7D),
+            status_warning: Color32::from_rgb(0xFF, 0x8A, 0x2B),
+            status_negative: Color32::from_rgb(0xFF, 0x38, 0x64),
+            // rgba(225, 220, 255, 0.13)
+            hairline: Color32::from_rgba_unmultiplied(225, 220, 255, 33),
+            hairline_hover: Color32::from_rgba_unmultiplied(225, 220, 255, 64),
+            divider: Color32::from_rgba_unmultiplied(225, 220, 255, 24),
+            // rgba(255, 255, 255, 0.22)
+            top_catchlight: Color32::from_rgba_unmultiplied(255, 255, 255, 56),
             is_dark: true,
         }
     }
 
-    pub fn clean_light() -> Self {
-        let canvas = Color32::from_rgb(0xEE, 0xF1, 0xF6);
-        let chrome = Color32::from_rgb(0xE7, 0xEC, 0xF4);
-        let ink = Color32::from_rgb(0x14, 0x18, 0x20);
+    /// Airy frosted ice-lavender light translucent mode.
+    pub fn garuda_frost_light() -> Self {
         Self {
-            canvas_bg: canvas,
-            chrome_bg: chrome,
-            glass_rest: lerp_color(canvas, Color32::WHITE, 0.85),
-            glass_hover: Color32::WHITE,
-            glass_floating: Color32::WHITE,
-            recessed_bg: lerp_color(chrome, ink, 0.07),
-            popover_bg: Color32::WHITE,
-            text_primary: Color32::from_rgb(0x1B, 0x1E, 0x26),
-            text_secondary: Color32::from_rgb(0x5C, 0x64, 0x72),
-            text_disabled: Color32::from_rgb(0x8C, 0x93, 0xA0),
-            ember: Color32::from_rgb(0xEF, 0x5D, 0x00),
-            ember_label: Color32::from_rgb(0xFF, 0xF7, 0xF2),
-            ember_halo: Color32::from_rgba_unmultiplied(0xEF, 0x5D, 0x00, 46),
-            cyan: Color32::from_rgb(0x00, 0x8F, 0xB0),
-            status_positive: Color32::from_rgb(0x16, 0xA3, 0x4A),
-            status_negative: Color32::from_rgb(0xDC, 0x26, 0x26),
-            hairline: Color32::from_rgba_unmultiplied(20, 24, 32, 20),
-            hairline_hover: Color32::from_rgba_unmultiplied(20, 24, 32, 44),
-            divider: Color32::from_rgba_unmultiplied(20, 24, 32, 15),
+            canvas_bg: Color32::from_rgb(0xEC, 0xEF, 0xF7),
+            // rgba(246, 248, 253, 0.78)
+            chrome_bg: Color32::from_rgba_unmultiplied(246, 248, 253, 199),
+            // rgba(255, 255, 255, 0.72)
+            glass_rest: Color32::from_rgba_unmultiplied(255, 255, 255, 184),
+            // rgba(255, 255, 255, 0.90)
+            glass_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 230),
+            glass_floating: Color32::from_rgba_unmultiplied(255, 255, 255, 214),
+            recessed_bg: Color32::from_rgba_unmultiplied(224, 229, 242, 165),
+            popover_bg: Color32::from_rgba_unmultiplied(250, 251, 255, 244),
+            text_primary: Color32::from_rgb(0x18, 0x1B, 0x26),
+            text_secondary: Color32::from_rgb(0x4F, 0x56, 0x6B),
+            text_disabled: Color32::from_rgb(0x7A, 0x82, 0x99),
+            accent_magenta: Color32::from_rgb(0xB8, 0x0E, 0xC4),
+            accent_violet: Color32::from_rgb(0x7C, 0x3A, 0xED),
+            accent_label: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            accent_halo: Color32::from_rgba_unmultiplied(0xB8, 0x0E, 0xC4, 34),
+            cyan: Color32::from_rgb(0x00, 0x99, 0xCC),
+            status_positive: Color32::from_rgb(0x05, 0x96, 0x69),
+            status_warning: Color32::from_rgb(0xEA, 0x58, 0x0C),
+            status_negative: Color32::from_rgb(0xE1, 0x1D, 0x48),
+            // rgba(30, 35, 60, 0.09)
+            hairline: Color32::from_rgba_unmultiplied(30, 35, 60, 23),
+            hairline_hover: Color32::from_rgba_unmultiplied(30, 35, 60, 48),
+            divider: Color32::from_rgba_unmultiplied(30, 35, 60, 20),
+            // rgba(255, 255, 255, 0.95)
             top_catchlight: Color32::from_rgba_unmultiplied(255, 255, 255, 242),
-            glow_warm: Color32::from_rgba_unmultiplied(0xEF, 0x5D, 0x00, 10),
-            glow_cool: Color32::from_rgba_unmultiplied(0x00, 0x8F, 0xB0, 12),
             is_dark: false,
         }
     }
 
+    /// Always opaque (`alpha = 1.0`) so `surfman`'s main FBO never hits GL 1286.
     pub fn clear_color_gl(&self) -> [f32; 4] {
         [
-            self.chrome_bg.r() as f32 / 255.0,
-            self.chrome_bg.g() as f32 / 255.0,
-            self.chrome_bg.b() as f32 / 255.0,
+            self.canvas_bg.r() as f32 / 255.0,
+            self.canvas_bg.g() as f32 / 255.0,
+            self.canvas_bg.b() as f32 / 255.0,
             1.0,
         ]
     }
@@ -206,6 +221,75 @@ pub fn pin_tint(seed: &str, palette: ThemePalette) -> Color32 {
     lerp_color(palette.glass_rest, accent, mix)
 }
 
+/// Paint a smooth horizontal gradient rounded pill via a single contour-fitted
+/// triangle strip mesh (sharp anti-aliased silhouette, zero per-pixel texture cost).
+pub fn paint_horizontal_gradient_pill(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    left_color: Color32,
+    right_color: Color32,
+) {
+    let w = rect.width();
+    let h = rect.height();
+    if w <= 0.5 || h <= 0.5 {
+        return;
+    }
+    let r = radius.clamp(0.0, w.min(h) * 0.5);
+    let cy_top = rect.top() + r;
+    let cy_bot = rect.bottom() - r;
+
+    let mut xs = Vec::with_capacity(26);
+    if r > 0.5 {
+        let cap_steps = 8usize;
+        for i in 0..=cap_steps {
+            let t = i as f32 / cap_steps as f32;
+            let x = rect.left() + r * (1.0 - (t * std::f32::consts::FRAC_PI_2).cos());
+            xs.push(x);
+        }
+        if rect.right() - r > rect.left() + r + 1.0 {
+            xs.push((rect.left() + rect.right()) * 0.5);
+        }
+        for i in 0..=cap_steps {
+            let t = i as f32 / cap_steps as f32;
+            let x = rect.right() - r + r * (t * std::f32::consts::FRAC_PI_2).sin();
+            xs.push(x);
+        }
+    } else {
+        xs.push(rect.left());
+        xs.push(rect.right());
+    }
+
+    let mut mesh = egui::Mesh::default();
+    let left_limit = rect.left() + r;
+    let right_limit = rect.right() - r;
+
+    for (idx, x) in xs.iter().copied().enumerate() {
+        let t = ((x - rect.left()) / w).clamp(0.0, 1.0);
+        let col = lerp_color(left_color, right_color, t);
+        let dy = if x < left_limit {
+            let dx = left_limit - x;
+            (r * r - dx * dx).max(0.0).sqrt()
+        } else if x > right_limit {
+            let dx = x - right_limit;
+            (r * r - dx * dx).max(0.0).sqrt()
+        } else {
+            r
+        };
+        let top_y = cy_top - dy;
+        let bot_y = cy_bot + dy;
+        mesh.colored_vertex(Pos2::new(x, top_y), col);
+        mesh.colored_vertex(Pos2::new(x, bot_y), col);
+        if idx > 0 {
+            let b = (idx as u32) * 2;
+            mesh.add_triangle(b - 2, b - 1, b);
+            mesh.add_triangle(b, b - 1, b + 1);
+        }
+    }
+
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// Paint a frosted glass surface purely in `egui` (zero framebuffer blur, zero extra FBO):
 /// (a) soft multi-step ambient shadow, (b) frosted rounded fill,
 /// (c) `1px` perimeter stroke, and (d) crisp `1px` top specular catchlight.
@@ -220,17 +304,17 @@ pub fn paint_glass_surface(
 ) {
     let s = shadow_strength.clamp(0.0, 1.0);
     if s > 0.01 {
-        let outer_a = (46.0 * s).round() as u8;
-        let tight_a = (68.0 * s).round() as u8;
+        let outer_a = (40.0 * s).round() as u8;
+        let tight_a = (58.0 * s).round() as u8;
         painter.rect_filled(
             rect.expand(1.5).translate(Vec2::new(0.0, 5.0 * s + 1.0)),
             Rounding::same(radius + 1.5),
-            Color32::from_rgba_unmultiplied(0, 0, 0, outer_a),
+            Color32::from_rgba_unmultiplied(8, 6, 18, outer_a),
         );
         painter.rect_filled(
             rect.translate(Vec2::new(0.0, 2.0 * s + 0.5)),
             Rounding::same(radius),
-            Color32::from_rgba_unmultiplied(0, 0, 0, tight_a),
+            Color32::from_rgba_unmultiplied(8, 6, 18, tight_a),
         );
     }
 
@@ -365,7 +449,7 @@ pub fn paint_fallback_garuda_icon(painter: &egui::Painter, rect: Rect, palette: 
     ];
     painter.add(egui::Shape::convex_polygon(
         beak.to_vec(),
-        palette.ember,
+        palette.accent_magenta,
         Stroke::new(1.0_f32, palette.cyan),
     ));
     painter.circle_filled(

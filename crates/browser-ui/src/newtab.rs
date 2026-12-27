@@ -1,4 +1,4 @@
-//! Spotlight-minimalist native Garuda New Tab Page (`rustium://newtab`).
+//! Minimal Garuda Dragonized Translucent New Tab Page (`rustium://newtab`).
 
 use browser_tabs::session::{SessionPin, SessionSearchEngine};
 pub use browser_tabs::session::NEWTAB_URL;
@@ -8,6 +8,7 @@ use egui::{
 };
 
 use crate::chrome::ChromeAction;
+use crate::icons;
 use crate::theme::{self, ThemePalette};
 
 /// Default search engine wrapper mirroring the persisted session enum.
@@ -70,46 +71,19 @@ impl PinEditorState {
     }
 }
 
-/// Low-cost atmospheric backdrop: warm ember glow upper-left, cool cyan glow lower-right.
-fn paint_atmospheric_backdrop(painter: &egui::Painter, rect: Rect, palette: ThemePalette) {
-    let warm_center = Pos2::new(
-        rect.left() + rect.width() * 0.24,
-        rect.top() + rect.height() * 0.22,
-    );
-    let cool_center = Pos2::new(
-        rect.left() + rect.width() * 0.78,
-        rect.top() + rect.height() * 0.76,
-    );
-    let base_r = rect.width().min(rect.height()).max(260.0) * 0.56;
-
-    for step in (1..=5).rev() {
-        let frac = step as f32 / 5.0;
-        let fade = (1.0 - frac * 0.68).clamp(0.0, 1.0);
-        painter.circle_filled(
-            warm_center,
-            base_r * frac,
-            palette.glow_warm.linear_multiply(fade),
-        );
-        painter.circle_filled(
-            cool_center,
-            base_r * frac * 1.05,
-            palette.glow_cool.linear_multiply(fade),
-        );
-    }
-}
-
-/// Draw the Spotlight-minimalist New Tab Page:
-/// - Atmospheric backdrop
-/// - Garuda emblem + `"Private by default. One page awake."`
-/// - Concentric floating Spotlight capsule (`height 46`, `radius 23`, `pad 5`) with
-///   embedded `#FF6A00` Search capsule (`height 36`, `radius 18`)
-/// - Symmetrical Speed Dial grid (`112×94` cards, `radius 18`, `14px` gap) wrapping cleanly
-///   when the Settings inspector is open on narrower windows.
+/// Draw the clean Garuda Dragonized Translucent New Tab Page:
+/// - Cached smooth dithered mesh gradient backdrop (zero `circle_filled` bullseyes)
+/// - Garuda emblem
+/// - Minimal frosted translucent Search capsule (`height 46`, `radius 23`, `pad 5`)
+///   with embedded Garuda magenta-violet gradient Search button (`height 36`, `radius 18`)
+/// - Symmetrical translucent Speed Dial cards (`112×92`, `radius 16`, `14px` gap)
+///   featuring BeautyLine-inspired neon-outline vector icons
 #[allow(clippy::too_many_arguments)]
 pub fn draw_newtab_page(
     ctx: &egui::Context,
     palette: ThemePalette,
     garuda_texture: Option<&TextureHandle>,
+    backdrop_texture: Option<&TextureHandle>,
     search_text: &mut String,
     search_has_focus: &mut bool,
     request_focus_search: &mut bool,
@@ -118,22 +92,29 @@ pub fn draw_newtab_page(
     pin_editor: &mut PinEditorState,
 ) -> Option<ChromeAction> {
     let mut action = None;
+    let screen_rect = ctx.screen_rect();
 
     egui::CentralPanel::default()
-        .frame(Frame::none().fill(palette.canvas_bg))
+        .frame(Frame::none().fill(Color32::TRANSPARENT))
         .show(ctx, |ui| {
             let panel_rect = ui.max_rect();
-            paint_atmospheric_backdrop(ui.painter(), panel_rect, palette);
+            icons::paint_backdrop_slice(
+                ui.painter(),
+                backdrop_texture,
+                panel_rect,
+                screen_rect,
+                palette.canvas_bg,
+            );
 
             let avail = ui.available_size();
-            let top_pad = ((avail.y - 390.0) * 0.34).max(32.0);
+            let top_pad = ((avail.y - 350.0) * 0.34).max(36.0);
             let search_bar_w = (avail.x - 48.0).clamp(280.0, 560.0);
 
             ui.vertical_centered(|ui| {
                 ui.add_space(top_pad);
 
-                // Garuda emblem (60×60 logical)
-                let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(60.0), Sense::hover());
+                // Garuda emblem (64×64 logical) — silent, clean, no generic tagline
+                let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
                 if let Some(tex) = garuda_texture {
                     ui.painter().image(
                         tex.id(),
@@ -145,23 +126,15 @@ pub fn draw_newtab_page(
                     theme::paint_fallback_garuda_icon(ui.painter(), logo_rect, palette);
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(28.0);
 
-                ui.label(
-                    egui::RichText::new("Private by default. One page awake.")
-                        .font(FontId::proportional(13.0))
-                        .color(palette.text_secondary),
-                );
-
-                ui.add_space(24.0);
-
-                // Concentric Spotlight search capsule: outer r=23 (h=46), pad=5, inner CTA r=18 (h=36)
+                // Concentric translucent Search capsule: outer r=23 (h=46), pad=5, inner CTA r=18 (h=36)
                 let pill_h = 46.0_f32;
                 let outer_r = 23.0_f32;
                 let pad = 5.0_f32;
-                let btn_h = pill_h - pad * 2.0; // 36.0
-                let btn_r = btn_h * 0.5; // 18.0 -> exact 18 + 5 = 23 concentric radius
-                let btn_w = 88.0_f32;
+                let btn_h = pill_h - pad * 2.0;
+                let btn_r = btn_h * 0.5;
+                let btn_w = 90.0_f32;
 
                 let (pill_rect, pill_bg_resp) =
                     ui.allocate_exact_size(Vec2::new(search_bar_w, pill_h), Sense::hover());
@@ -170,7 +143,7 @@ pub fn draw_newtab_page(
                     ui.painter().rect_filled(
                         pill_rect.expand(2.5),
                         Rounding::same(outer_r + 2.5),
-                        palette.ember_halo,
+                        palette.accent_halo,
                     );
                 }
 
@@ -188,10 +161,10 @@ pub fn draw_newtab_page(
                     palette.glass_floating,
                     border,
                     palette.top_catchlight,
-                    0.85,
+                    0.75,
                 );
 
-                // Subtle vector magnifying glass on the left
+                // Crisp vector magnifying glass on the left
                 let ico_center = Pos2::new(pill_rect.left() + 23.0, pill_rect.center().y);
                 let ico_stroke = Stroke::new(
                     1.5_f32,
@@ -214,7 +187,7 @@ pub fn draw_newtab_page(
                     ico_stroke,
                 );
 
-                // Embedded Dragon Ember Search capsule (`r=18`)
+                // Embedded Garuda magenta-violet gradient Search button (`r=18`)
                 let btn_rect = Rect::from_min_size(
                     Pos2::new(pill_rect.right() - btn_w - pad, pill_rect.top() + pad),
                     Vec2::new(btn_w, btn_h),
@@ -228,19 +201,28 @@ pub fn draw_newtab_page(
                 if btn_hovered {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
-                let btn_fill = if btn_hovered {
-                    theme::lerp_color(palette.ember, Color32::WHITE, 0.14)
+                let (grad_l, grad_r) = if btn_hovered {
+                    (
+                        theme::lerp_color(palette.accent_magenta, Color32::WHITE, 0.14),
+                        theme::lerp_color(palette.accent_violet, Color32::WHITE, 0.14),
+                    )
                 } else {
-                    palette.ember
+                    (palette.accent_magenta, palette.accent_violet)
                 };
-                ui.painter()
-                    .rect_filled(btn_rect, Rounding::same(btn_r), btn_fill);
+                theme::paint_horizontal_gradient_pill(ui.painter(), btn_rect, btn_r, grad_l, grad_r);
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(btn_rect.left() + btn_r * 0.8, btn_rect.top() + 0.8),
+                        Pos2::new(btn_rect.right() - btn_r * 0.8, btn_rect.top() + 0.8),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 68)),
+                );
                 ui.painter().text(
                     btn_rect.center(),
                     Align2::CENTER_CENTER,
                     "Search",
                     FontId::proportional(13.0),
-                    palette.ember_label,
+                    palette.accent_label,
                 );
 
                 // Borderless text input between search icon and CTA
@@ -255,7 +237,7 @@ pub fn draw_newtab_page(
                         .id(id)
                         .frame(false)
                         .hint_text(
-                            egui::RichText::new("What are you looking for today?")
+                            egui::RichText::new("Search the web or enter URL")
                                 .color(palette.text_secondary),
                         )
                         .text_color(palette.text_primary)
@@ -286,13 +268,12 @@ pub fn draw_newtab_page(
                     action = Some(ChromeAction::Navigate(search_text.trim().to_string()));
                 }
 
-                ui.add_space(32.0);
+                ui.add_space(34.0);
 
-                // Symmetrical Speed Dial grid: up to 5 uniform `112×94` glass cards (`radius 18`, `gap 14`),
-                // wrapping cleanly when narrower (e.g. Settings inspector open).
+                // Symmetrical translucent Speed Dial grid (`112×92`, `radius 16`, `gap 14`).
                 let total_items = pins.len() + 1;
                 let card_w = 112.0_f32;
-                let card_h = 94.0_f32;
+                let card_h = 92.0_f32;
                 let card_gap = 14.0_f32;
                 let max_fit_cols =
                     (((avail.x - 40.0 + card_gap) / (card_w + card_gap)).floor() as usize)
@@ -383,6 +364,7 @@ fn draw_speed_dial_card(
     } else {
         slot_rect
     };
+    let accent = icons::pin_accent(&pin.url, palette);
     let fill = if hovered {
         palette.glass_hover
     } else {
@@ -391,7 +373,7 @@ fn draw_speed_dial_card(
     let stroke = Stroke::new(
         1.0_f32,
         if hovered {
-            palette.hairline_hover
+            accent.linear_multiply(if palette.is_dark { 0.55 } else { 0.45 })
         } else {
             palette.hairline
         },
@@ -401,28 +383,27 @@ fn draw_speed_dial_card(
     theme::paint_glass_surface(
         painter,
         rect,
-        18.0,
+        16.0,
         fill,
         stroke,
         palette.top_catchlight,
-        if hovered { 0.8 } else { 0.45 },
+        if hovered { 0.65 } else { 0.35 },
     );
 
-    let badge = monogram(&pin.title);
-    let badge_center = Pos2::new(rect.center().x, rect.top() + 34.0);
-    painter.circle_filled(badge_center, 18.0, theme::pin_tint(&pin.url, palette));
-    painter.circle_stroke(badge_center, 18.0, Stroke::new(1.0_f32, palette.hairline));
-    painter.text(
-        badge_center,
-        Align2::CENTER_CENTER,
-        badge,
-        FontId::proportional(11.5),
-        palette.text_primary,
+    let icon_center = Pos2::new(rect.center().x, rect.top() + 34.0);
+    icons::paint_beauty_pin_icon(
+        painter,
+        icon_center,
+        38.0,
+        &pin.url,
+        &pin.title,
+        hovered,
+        palette,
     );
 
     let label = truncate_label(&pin.title, 12);
     painter.text(
-        Pos2::new(rect.center().x, rect.bottom() - 20.0),
+        Pos2::new(rect.center().x, rect.bottom() - 18.0),
         Align2::CENTER_CENTER,
         label,
         FontId::proportional(12.5),
@@ -481,7 +462,7 @@ fn draw_add_card(ui: &mut egui::Ui, width: f32, height: f32, palette: ThemePalet
     let fill = if hovered {
         palette.glass_hover
     } else {
-        palette.glass_rest.linear_multiply(0.70)
+        palette.glass_rest.linear_multiply(0.76)
     };
     let stroke = Stroke::new(
         1.0_f32,
@@ -496,30 +477,23 @@ fn draw_add_card(ui: &mut egui::Ui, width: f32, height: f32, palette: ThemePalet
     theme::paint_glass_surface(
         painter,
         rect,
-        18.0,
+        16.0,
         fill,
         stroke,
         palette.top_catchlight,
-        if hovered { 0.7 } else { 0.35 },
+        if hovered { 0.55 } else { 0.25 },
     );
 
-    let c = Pos2::new(rect.center().x, rect.top() + 34.0);
+    let icon_center = Pos2::new(rect.center().x, rect.top() + 34.0);
+    icons::paint_beauty_add_icon(painter, icon_center, 38.0, hovered, palette);
+
     let fg = if hovered {
         palette.text_primary
     } else {
         palette.text_secondary
     };
-    painter.circle_stroke(c, 16.0, Stroke::new(1.0_f32, fg));
-    painter.line_segment(
-        [Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)],
-        Stroke::new(1.5_f32, fg),
-    );
-    painter.line_segment(
-        [Pos2::new(c.x, c.y - 5.0), Pos2::new(c.x, c.y + 5.0)],
-        Stroke::new(1.5_f32, fg),
-    );
     painter.text(
-        Pos2::new(rect.center().x, rect.bottom() - 20.0),
+        Pos2::new(rect.center().x, rect.bottom() - 18.0),
         Align2::CENTER_CENTER,
         "Add",
         FontId::proportional(12.5),
@@ -577,15 +551,28 @@ fn draw_pin_editor(
         let mut save_clicked = enter;
 
         ui.horizontal(|ui| {
-            let save_btn = egui::Button::new(
-                egui::RichText::new("Save pin")
-                    .color(palette.ember_label)
-                    .font(FontId::proportional(12.5)),
-            )
-            .fill(palette.ember)
-            .stroke(Stroke::NONE)
-            .rounding(Rounding::same(10.0));
-            if ui.add(save_btn).clicked() {
+            let (save_rect, save_resp) =
+                ui.allocate_exact_size(Vec2::new(86.0, 30.0), Sense::click());
+            if save_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let (gl, gr) = if save_resp.hovered() {
+                (
+                    theme::lerp_color(palette.accent_magenta, Color32::WHITE, 0.14),
+                    theme::lerp_color(palette.accent_violet, Color32::WHITE, 0.14),
+                )
+            } else {
+                (palette.accent_magenta, palette.accent_violet)
+            };
+            theme::paint_horizontal_gradient_pill(ui.painter(), save_rect, 10.0, gl, gr);
+            ui.painter().text(
+                save_rect.center(),
+                Align2::CENTER_CENTER,
+                "Save pin",
+                FontId::proportional(12.5),
+                palette.accent_label,
+            );
+            if save_resp.clicked() {
                 save_clicked = true;
             }
             if ui
