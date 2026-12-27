@@ -1,4 +1,4 @@
-//! Minimalist macOS/cross-OS glassmorphism browser chrome with strict 95/5 color discipline.
+//! SwiftUI-inspired macOS/cross-OS glassmorphism browser chrome.
 
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
@@ -13,14 +13,14 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 use crate::newtab::{self, PinEditorState, SearchEngine, NEWTAB_URL};
 use crate::theme::{
-    self, GlassTier, ThemeMode, ThemePalette, MACOS_TRAFFIC_LIGHT_PAD, NAV_BAR_HEIGHT,
-    SETTINGS_WIDTH, SIDEBAR_WIDTH, TAB_BAR_HEIGHT,
+    self, ThemeMode, ThemePalette, MACOS_TRAFFIC_LIGHT_PAD, NAV_BAR_HEIGHT, SETTINGS_WIDTH,
+    SIDEBAR_WIDTH, TAB_BAR_HEIGHT,
 };
 
 const RAM_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
-const OMNIBOX_MAX_WIDTH: f32 = 560.0;
+const OMNIBOX_MAX_WIDTH: f32 = 680.0;
 
-/// Actions emitted by chrome, rail, settings drawer, and New Tab page back to `BrowserApp`.
+/// Actions emitted by chrome, rail, settings inspector, and New Tab page back to `BrowserApp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChromeAction {
     Navigate(String),
@@ -54,7 +54,7 @@ enum NavIcon {
     Gear,
 }
 
-/// UI state owned by the browser chrome, rail, settings drawer, and New Tab page.
+/// UI state owned by the browser chrome, rail, settings inspector, and New Tab page.
 pub struct ChromeState {
     pub address_text: String,
     pub newtab_search_text: String,
@@ -179,14 +179,14 @@ fn refresh_process_ram_mb(sys: &mut System, pid: Pid) -> u64 {
         .unwrap_or(0)
 }
 
-/// Snapshot of real runtime diagnostics shown in the Settings drawer.
+/// Snapshot of real runtime diagnostics shown in the Settings inspector.
 pub struct DiagnosticsInfo {
     pub live_webviews: usize,
     pub sleeping_tabs: usize,
     pub scale_factor: f32,
 }
 
-/// Draw top chrome, collapsible left rail, optional right settings drawer,
+/// Draw top chrome, collapsible left pins rail, optional right settings inspector,
 /// and (when active tab is `rustium://newtab`) the native New Tab page.
 pub fn draw_ui(
     ctx: &egui::Context,
@@ -199,7 +199,7 @@ pub fn draw_ui(
     let palette = state.palette();
     state.maybe_refresh_ram();
 
-    // Row 1: Tab strip (`38px` macOS aligned with traffic lights, `34px` Linux/Win)
+    // Row 1: Tab strip (`38px` macOS aligned with traffic lights, `34px` Linux/Windows)
     let tab_v_pad = (TAB_BAR_HEIGHT - 26.0) * 0.5;
     egui::TopBottomPanel::top("garuda_tab_bar")
         .exact_height(TAB_BAR_HEIGHT)
@@ -213,7 +213,7 @@ pub fn draw_ui(
             draw_tab_bar(ui, tab_manager, state, palette, &mut actions);
         });
 
-    // Row 2: Navigation & centered capped omnibox (`40px`)
+    // Row 2: Minimal Nav Bar (`40px`)
     egui::TopBottomPanel::top("garuda_nav_bar")
         .exact_height(NAV_BAR_HEIGHT)
         .show_separator_line(false)
@@ -232,7 +232,7 @@ pub fn draw_ui(
             let painter = ui.painter();
             painter.line_segment(
                 [Pos2::new(full_left, y - 0.5), Pos2::new(full_right, y - 0.5)],
-                Stroke::new(1.0_f32, palette.border),
+                Stroke::new(1.0_f32, palette.divider),
             );
             if state.is_loading && !is_newtab {
                 let t = (ui.input(|i| i.time) as f32 * 0.95).fract();
@@ -257,7 +257,7 @@ pub fn draw_ui(
             }
         });
 
-    // Collapsible Left Dock Rail (48px, unified chrome surface)
+    // Collapsible Left Pins Rail (`48px`, unified `#181B28` chrome surface; no duplicate settings button)
     if state.sidebar_visible {
         egui::SidePanel::left("garuda_sidebar")
             .exact_width(SIDEBAR_WIDTH)
@@ -275,13 +275,13 @@ pub fn draw_ui(
                         Pos2::new(panel_rect.right() + 7.0, panel_rect.top() - 10.0),
                         Pos2::new(panel_rect.right() + 7.0, panel_rect.bottom() + 10.0),
                     ],
-                    Stroke::new(1.0_f32, palette.border),
+                    Stroke::new(1.0_f32, palette.divider),
                 );
-                draw_sidebar(ui, &state.pins, palette, state.settings_open, &mut actions);
+                draw_sidebar(ui, &state.pins, palette, &mut actions);
             });
     }
 
-    // Non-blocking Right Settings Drawer (280px, unified chrome surface)
+    // Non-blocking Right Settings Inspector (`280px`, unified `#181B28` chrome surface)
     if state.settings_open {
         egui::SidePanel::right("garuda_settings")
             .exact_width(SETTINGS_WIDTH)
@@ -299,9 +299,9 @@ pub fn draw_ui(
                         Pos2::new(panel_rect.left() - 16.0, panel_rect.top() - 16.0),
                         Pos2::new(panel_rect.left() - 16.0, panel_rect.bottom() + 16.0),
                     ],
-                    Stroke::new(1.0_f32, palette.border),
+                    Stroke::new(1.0_f32, palette.divider),
                 );
-                draw_settings_drawer(ui, state, diagnostics, palette, &mut actions);
+                draw_settings_inspector(ui, state, diagnostics, palette, &mut actions);
             });
     }
 
@@ -339,7 +339,8 @@ fn draw_tab_bar(
             ui.add_space(MACOS_TRAFFIC_LIGHT_PAD - 8.0);
         }
 
-        let (logo_rect, logo_resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+        // Crisp `18×18` Garuda emblem (click -> New Tab)
+        let (logo_rect, logo_resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
         if logo_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
@@ -362,7 +363,7 @@ fn draw_tab_bar(
         let active_id = tab_manager.active_tab_id();
         let tab_count = tab_manager.len().max(1);
         let available = (ui.available_width() - 34.0).max(120.0);
-        let tab_width = (available / tab_count as f32 - 4.0).clamp(108.0, 210.0);
+        let tab_width = (available / tab_count as f32 - 4.0).clamp(108.0, 200.0);
 
         for tab in tab_manager.tabs() {
             let is_active = Some(tab.id) == active_id;
@@ -375,15 +376,15 @@ fn draw_tab_bar(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(tab.url.as_str())
             };
-            let label = truncate_label(raw_label, 22);
+            let label = truncate_label(raw_label, 20);
 
             let (pill_rect, _) =
                 ui.allocate_exact_size(Vec2::new(tab_width, 26.0), Sense::hover());
 
-            // Disjoint hitboxes: `×` (18×18) always consumes clicks before the parent tab body.
+            // Disjoint hitboxes: close `×` (`16×16`) always consumes clicks before tab body.
             let close_rect = Rect::from_center_size(
                 Pos2::new(pill_rect.right() - 12.0, pill_rect.center().y),
-                Vec2::splat(18.0),
+                Vec2::splat(16.0),
             );
             let body_rect = Rect::from_min_max(
                 pill_rect.min,
@@ -408,52 +409,60 @@ fn draw_tab_bar(
 
             let painter = ui.painter();
             if is_active {
-                theme::paint_glass_card(
+                theme::paint_glass_surface(
                     painter,
                     pill_rect,
-                    10.0,
-                    GlassTier::Surface,
-                    false,
-                    false,
-                    palette,
+                    9.0,
+                    palette.glass_rest,
+                    Stroke::new(1.0_f32, palette.hairline),
+                    palette.top_catchlight,
+                    0.35,
                 );
+                // Solid 6px Dragon Ember dot for active tab
                 painter.circle_filled(
                     Pos2::new(pill_rect.left() + 10.0, pill_rect.center().y),
-                    2.6,
+                    3.0,
                     palette.ember,
                 );
             } else {
-                let fill = if any_hover {
-                    palette.surface_hover.linear_multiply(0.65)
-                } else {
-                    Color32::TRANSPARENT
-                };
-                painter.rect_filled(pill_rect, Rounding::same(10.0), fill);
+                if any_hover {
+                    painter.rect_filled(
+                        pill_rect,
+                        Rounding::same(9.0),
+                        palette.glass_hover.linear_multiply(0.75),
+                    );
+                }
                 if is_sleeping {
-                    painter.circle_filled(
+                    // Hollow 1.5px muted ring (6px diameter) for sleeping zero-RAM tab
+                    painter.circle_stroke(
                         Pos2::new(pill_rect.left() + 10.0, pill_rect.center().y),
-                        2.2,
-                        palette.text_muted.linear_multiply(0.75),
+                        2.5,
+                        Stroke::new(1.5_f32, palette.text_disabled),
                     );
                 }
             }
 
             let text_left = if is_active || is_sleeping {
-                pill_rect.left() + 18.0
+                pill_rect.left() + 19.0
             } else {
                 pill_rect.left() + 10.0
             };
 
-            let text_color = if is_active {
-                palette.text_active
-            } else if any_hover {
+            let show_close = is_active || any_hover;
+            let text_right = if show_close {
+                close_rect.left() - 2.0
+            } else {
+                pill_rect.right() - 8.0
+            };
+
+            let text_color = if is_active || any_hover {
                 palette.text_primary
             } else {
-                palette.text_muted
+                palette.text_secondary
             };
             let text_clip = Rect::from_min_max(
                 Pos2::new(text_left, pill_rect.top()),
-                Pos2::new(close_rect.left() - 2.0, pill_rect.bottom()),
+                Pos2::new(text_right, pill_rect.bottom()),
             );
             painter.with_clip_rect(text_clip).text(
                 Pos2::new(text_left, pill_rect.center().y),
@@ -463,28 +472,28 @@ fn draw_tab_bar(
                 text_color,
             );
 
-            if close_resp.hovered() {
-                painter.circle_filled(
+            if show_close {
+                if close_resp.hovered() {
+                    painter.circle_filled(
+                        close_rect.center(),
+                        7.5,
+                        palette.status_negative.linear_multiply(0.22),
+                    );
+                }
+                let close_color = if close_resp.hovered() {
+                    palette.status_negative
+                } else {
+                    palette.text_secondary
+                };
+                draw_cross_icon(
+                    painter,
                     close_rect.center(),
-                    8.0,
-                    palette.status_negative.linear_multiply(0.22),
+                    3.2,
+                    Stroke::new(1.4_f32, close_color),
                 );
             }
-            let close_color = if close_resp.hovered() {
-                palette.status_negative
-            } else if is_active || any_hover {
-                palette.text_primary
-            } else {
-                palette.text_muted
-            };
-            draw_cross_icon(
-                painter,
-                close_rect.center(),
-                3.4,
-                Stroke::new(1.4_f32, close_color),
-            );
 
-            if close_resp.on_hover_text("Close tab").clicked() {
+            if show_close && close_resp.on_hover_text("Close tab").clicked() {
                 actions.push(ChromeAction::CloseTab(tab.id));
             } else if body_resp.clicked() {
                 actions.push(ChromeAction::SelectTab(tab.id));
@@ -504,7 +513,7 @@ fn draw_tab_bar(
             actions.push(ChromeAction::NewTab);
         }
 
-        // Empty remaining tab-strip space acts as a native window drag region.
+        // Empty remaining tab-strip space triggers native window drag.
         let drag_w = ui.available_width();
         if drag_w > 4.0 {
             let (_, drag_resp) = ui.allocate_exact_size(Vec2::new(drag_w, 26.0), Sense::drag());
@@ -528,35 +537,47 @@ fn draw_nav_bar(
     let ram_font = FontId::proportional(11.0);
     let ram_text_w = ui
         .painter()
-        .layout_no_wrap(ram_text.clone(), ram_font.clone(), palette.text_muted)
+        .layout_no_wrap(ram_text.clone(), ram_font.clone(), palette.text_secondary)
         .size()
         .x;
     let ram_pill_w = ram_text_w + 26.0;
-    let left_cluster_w = 3.0 * btn_sz.x + 8.0;
-    let right_cluster_w = ram_pill_w + 2.0 * btn_sz.x + 16.0;
+    let left_cluster_w = 4.0 * btn_sz.x + 12.0;
+    let right_cluster_w = ram_pill_w + btn_sz.x + 12.0;
 
-    // 1. Quiet ghost left navigation cluster
+    // 1. Left cluster: Back, Forward, Reload/Stop, Left Rail toggle
     let left_rect = Rect::from_min_size(row_rect.min, Vec2::new(left_cluster_w, row_rect.height()));
     ui.allocate_ui_at_rect(left_rect, |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if ghost_icon_button(ui, NavIcon::Back, state.can_go_back, false, btn_sz, 8.0, palette, "Back") {
+            if ghost_icon_button(ui, NavIcon::Back, state.can_go_back, false, btn_sz, 14.0, palette, "Back") {
                 actions.push(ChromeAction::Back);
             }
-            if ghost_icon_button(ui, NavIcon::Forward, state.can_go_forward, false, btn_sz, 8.0, palette, "Forward") {
+            if ghost_icon_button(ui, NavIcon::Forward, state.can_go_forward, false, btn_sz, 14.0, palette, "Forward") {
                 actions.push(ChromeAction::Forward);
             }
             if state.is_loading && !is_newtab {
-                if ghost_icon_button(ui, NavIcon::Stop, true, false, btn_sz, 8.0, palette, "Stop") {
+                if ghost_icon_button(ui, NavIcon::Stop, true, false, btn_sz, 14.0, palette, "Stop") {
                     actions.push(ChromeAction::Stop);
                 }
-            } else if ghost_icon_button(ui, NavIcon::Reload, !is_newtab, false, btn_sz, 8.0, palette, "Reload") {
+            } else if ghost_icon_button(ui, NavIcon::Reload, !is_newtab, false, btn_sz, 14.0, palette, "Reload") {
                 actions.push(ChromeAction::Reload);
+            }
+            if ghost_icon_button(
+                ui,
+                NavIcon::Sidebar,
+                true,
+                state.sidebar_visible,
+                btn_sz,
+                14.0,
+                palette,
+                "Toggle left rail",
+            ) {
+                actions.push(ChromeAction::ToggleSidebar);
             }
         });
     });
 
-    // 2. Centered, width-capped glass omnibox
+    // 2. Centered capsule Omnibox (`height 28`, `radius 14`, capped at `680px`)
     let free_left = row_rect.left() + left_cluster_w + 16.0;
     let free_right = row_rect.right() - right_cluster_w - 16.0;
     let free_w = (free_right - free_left).max(120.0);
@@ -573,17 +594,33 @@ fn draw_nav_bar(
     let omni_hover = ui
         .interact(omni_rect, ui.make_persistent_id("garuda_omni_hover"), Sense::hover())
         .hovered();
-    theme::paint_glass_card(
+
+    if state.address_bar_has_focus {
+        ui.painter().rect_filled(
+            omni_rect.expand(2.5),
+            Rounding::same(16.5),
+            palette.ember_halo,
+        );
+    }
+
+    let stroke = if state.address_bar_has_focus {
+        Stroke::new(1.0_f32, palette.cyan)
+    } else if omni_hover {
+        Stroke::new(1.0_f32, palette.hairline_hover)
+    } else {
+        Stroke::new(1.0_f32, palette.hairline)
+    };
+    theme::paint_glass_surface(
         ui.painter(),
         omni_rect,
-        12.0,
-        GlassTier::Surface,
-        state.address_bar_has_focus,
-        omni_hover && !state.address_bar_has_focus,
-        palette,
+        14.0,
+        palette.recessed_bg,
+        stroke,
+        palette.divider,
+        0.0,
     );
 
-    let inner_rect = omni_rect.shrink2(Vec2::new(10.0, 4.0));
+    let inner_rect = omni_rect.shrink2(Vec2::new(12.0, 4.0));
     ui.allocate_ui_at_rect(inner_rect, |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -592,7 +629,7 @@ fn draw_nav_bar(
             if is_https {
                 draw_lock_icon(ui.painter(), ico_rect.center(), palette.status_positive);
             } else {
-                draw_search_icon(ui.painter(), ico_rect.center(), palette.text_muted);
+                draw_search_icon(ui.painter(), ico_rect.center(), palette.text_secondary);
             }
 
             let reserve_pin = if !is_newtab && !state.address_text.is_empty() {
@@ -605,9 +642,9 @@ fn draw_nav_bar(
                 .id(url_id)
                 .frame(false)
                 .hint_text(
-                    egui::RichText::new("Search or enter URL...").color(palette.text_muted),
+                    egui::RichText::new("Search or enter URL...").color(palette.text_secondary),
                 )
-                .text_color(palette.text_active)
+                .text_color(palette.text_primary)
                 .desired_width(edit_w)
                 .font(FontId::proportional(13.5));
 
@@ -655,7 +692,7 @@ fn draw_nav_bar(
                 } else if star_resp.hovered() {
                     palette.cyan
                 } else {
-                    palette.text_muted
+                    palette.text_secondary
                 };
                 draw_pin_dot_icon(ui.painter(), star_rect.center(), is_pinned, star_color);
                 let tip = if is_pinned { "Unpin site" } else { "Pin site" };
@@ -666,14 +703,14 @@ fn draw_nav_bar(
         });
     });
 
-    // 3. Quiet ghost right utility cluster
+    // 3. Single predictable right utility group: RSS pill + single Settings gear
     let right_rect = Rect::from_min_size(
         Pos2::new(row_rect.right() - right_cluster_w, row_rect.top()),
         Vec2::new(right_cluster_w, row_rect.height()),
     );
     ui.allocate_ui_at_rect(right_rect, |ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
 
             if ghost_icon_button(
                 ui,
@@ -681,27 +718,12 @@ fn draw_nav_bar(
                 true,
                 state.settings_open,
                 btn_sz,
-                8.0,
+                14.0,
                 palette,
                 "Settings",
             ) {
                 actions.push(ChromeAction::ToggleSettings);
             }
-
-            if ghost_icon_button(
-                ui,
-                NavIcon::Sidebar,
-                true,
-                state.sidebar_visible,
-                btn_sz,
-                8.0,
-                palette,
-                "Toggle sidebar",
-            ) {
-                actions.push(ChromeAction::ToggleSidebar);
-            }
-
-            ui.add_space(4.0);
 
             let dot_color = if state.ram_mb < 250 {
                 palette.status_positive
@@ -711,23 +733,28 @@ fn draw_nav_bar(
                 palette.status_negative
             };
 
-            Frame::none()
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0_f32, palette.border))
-                .rounding(Rounding::same(10.0))
-                .inner_margin(Margin::symmetric(8.0, 5.0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
-                        ui.painter().circle_filled(dot_rect.center(), 2.8, dot_color);
-                        ui.label(
-                            egui::RichText::new(ram_text)
-                                .font(ram_font)
-                                .color(palette.text_muted),
-                        );
-                    });
+            let (rss_rect, _) = ui.allocate_exact_size(Vec2::new(ram_pill_w, 24.0), Sense::hover());
+            theme::paint_glass_surface(
+                ui.painter(),
+                rss_rect,
+                12.0,
+                palette.glass_rest,
+                Stroke::new(1.0_f32, palette.hairline),
+                palette.divider,
+                0.0,
+            );
+            ui.allocate_ui_at_rect(rss_rect.shrink2(Vec2::new(8.0, 2.0)), |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 2.8, dot_color);
+                    ui.label(
+                        egui::RichText::new(ram_text)
+                            .font(ram_font)
+                            .color(palette.text_secondary),
+                    );
                 });
+            });
         });
     });
 }
@@ -736,7 +763,6 @@ fn draw_sidebar(
     ui: &mut egui::Ui,
     pins: &[SessionPin],
     palette: ThemePalette,
-    settings_open: bool,
     actions: &mut Vec<ChromeAction>,
 ) {
     ui.vertical_centered(|ui| {
@@ -748,58 +774,44 @@ fn draw_sidebar(
             if hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            let painter = ui.painter();
-            if hovered {
-                painter.rect(
-                    rect,
-                    Rounding::same(10.0),
-                    palette.surface_hover,
-                    Stroke::new(1.0_f32, palette.border_hover),
-                );
+            let base_fill = theme::pin_tint(&pin.url, palette);
+            let fill = if hovered {
+                theme::lerp_color(base_fill, Color32::WHITE, if palette.is_dark { 0.08 } else { 0.35 })
             } else {
-                painter.rect(
-                    rect,
-                    Rounding::same(10.0),
-                    palette.surface.linear_multiply(0.55),
-                    Stroke::new(1.0_f32, palette.border),
-                );
-            }
-            painter.text(
+                base_fill
+            };
+            let stroke = Stroke::new(
+                1.0_f32,
+                if hovered {
+                    palette.hairline_hover
+                } else {
+                    palette.hairline
+                },
+            );
+            theme::paint_glass_surface(
+                ui.painter(),
+                rect,
+                17.0,
+                fill,
+                stroke,
+                palette.top_catchlight,
+                if hovered { 0.65 } else { 0.25 },
+            );
+            ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 newtab::monogram(&pin.title),
-                FontId::proportional(11.0),
-                if hovered {
-                    palette.text_active
-                } else {
-                    palette.text_primary
-                },
+                FontId::proportional(11.5),
+                palette.text_primary,
             );
             if resp.on_hover_text(&pin.title).clicked() {
                 actions.push(ChromeAction::Navigate(pin.url.clone()));
             }
         }
-
-        let remaining = (ui.available_height() - 38.0).max(8.0);
-        ui.add_space(remaining);
-
-        // Quiet ghost bottom-left settings button
-        if ghost_icon_button(
-            ui,
-            NavIcon::Gear,
-            true,
-            settings_open,
-            Vec2::splat(34.0),
-            17.0,
-            palette,
-            "Settings",
-        ) {
-            actions.push(ChromeAction::ToggleSettings);
-        }
     });
 }
 
-fn draw_settings_drawer(
+fn draw_settings_inspector(
     ui: &mut egui::Ui,
     state: &ChromeState,
     diagnostics: DiagnosticsInfo,
@@ -808,9 +820,9 @@ fn draw_settings_drawer(
 ) {
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("Settings")
+            egui::RichText::new("Inspector")
                 .font(FontId::proportional(15.0))
-                .color(palette.text_active)
+                .color(palette.text_primary)
                 .strong(),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -818,16 +830,13 @@ fn draw_settings_drawer(
             let hovered = resp.hovered();
             if hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                ui.painter().circle_filled(
-                    rect.center(),
-                    11.0,
-                    palette.status_negative.linear_multiply(0.20),
-                );
+                ui.painter()
+                    .circle_filled(rect.center(), 11.0, palette.glass_hover);
             }
             let color = if hovered {
-                palette.status_negative
+                palette.text_primary
             } else {
-                palette.text_muted
+                palette.text_secondary
             };
             draw_cross_icon(ui.painter(), rect.center(), 4.0, Stroke::new(1.5_f32, color));
             if resp.on_hover_text("Close").clicked() {
@@ -836,12 +845,14 @@ fn draw_settings_drawer(
         });
     });
 
-    ui.add_space(16.0);
+    ui.add_space(18.0);
 
     section_heading(ui, "APPEARANCE", palette);
     ui.add_space(6.0);
     let theme_idx = usize::from(state.theme_mode == ThemeMode::Light);
-    if let Some(next) = segmented_control(ui, &["Dark", "Light"], theme_idx, palette, "seg_theme") {
+    if let Some(next) =
+        segmented_control(ui, &["Garuda Glass", "Clean Light"], theme_idx, palette, "seg_theme")
+    {
         let mode = if next == 0 {
             ThemeMode::Dark
         } else {
@@ -850,7 +861,7 @@ fn draw_settings_drawer(
         actions.push(ChromeAction::SetTheme(mode));
     }
 
-    ui.add_space(16.0);
+    ui.add_space(18.0);
 
     section_heading(ui, "SEARCH ENGINE", palette);
     ui.add_space(6.0);
@@ -866,21 +877,19 @@ fn draw_settings_drawer(
         actions.push(ChromeAction::SetSearchEngine(engine));
     }
 
-    ui.add_space(16.0);
+    ui.add_space(18.0);
 
-    section_heading(ui, "LIVE TABS CAP", palette);
+    section_heading(ui, "MEMORY", palette);
     ui.add_space(6.0);
     let warm_idx = usize::from(state.warm_tabs);
-    if let Some(next) =
-        segmented_control(ui, &["1 Strict", "2 Warm"], warm_idx, palette, "seg_warm")
-    {
+    if let Some(next) = segmented_control(ui, &["1 live", "2 warm"], warm_idx, palette, "seg_warm") {
         let want_warm = next == 1;
         if want_warm != state.warm_tabs {
             actions.push(ChromeAction::ToggleWarmTabs);
         }
     }
 
-    ui.add_space(16.0);
+    ui.add_space(18.0);
 
     section_heading(ui, "LEFT RAIL", palette);
     ui.add_space(6.0);
@@ -893,22 +902,22 @@ fn draw_settings_drawer(
         }
     }
 
-    ui.add_space(24.0);
+    ui.add_space(22.0);
 
     section_heading(ui, "DIAGNOSTICS", palette);
     ui.add_space(8.0);
     let (card_rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 132.0), Sense::hover());
-    theme::paint_glass_card(
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 144.0), Sense::hover());
+    theme::paint_glass_surface(
         ui.painter(),
         card_rect,
         14.0,
-        GlassTier::Surface,
-        false,
-        false,
-        palette,
+        palette.glass_rest,
+        Stroke::new(1.0_f32, palette.hairline),
+        palette.top_catchlight,
+        0.45,
     );
-    let inner = card_rect.shrink2(Vec2::new(14.0, 12.0));
+    let inner = card_rect.shrink2(Vec2::new(14.0, 14.0));
     ui.allocate_ui_at_rect(inner, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
         diag_row(ui, "Process RSS", &format!("{} MB", state.ram_mb), palette);
@@ -920,13 +929,13 @@ fn draw_settings_drawer(
         );
         diag_row(
             ui,
-            "Sleeping tabs",
+            "Sleeping Tabs",
             &diagnostics.sleeping_tabs.to_string(),
             palette,
         );
         diag_row(
             ui,
-            "Scale factor",
+            "Scale Factor",
             &format!("{:.2}x", diagnostics.scale_factor),
             palette,
         );
@@ -934,7 +943,7 @@ fn draw_settings_drawer(
     });
 }
 
-/// macOS-style frosted segmented control with recessed track and floating active thumb.
+/// Concentric macOS frosted segmented control (`radius 10`, `pad 3`, active thumb `radius 7`).
 fn segmented_control(
     ui: &mut egui::Ui,
     options: &[&str],
@@ -952,9 +961,9 @@ fn segmented_control(
 
     ui.painter().rect(
         track_rect,
-        Rounding::same(9.0),
-        palette.track_bg,
-        Stroke::new(1.0_f32, palette.border),
+        Rounding::same(10.0),
+        palette.recessed_bg,
+        Stroke::new(1.0_f32, palette.hairline),
     );
 
     let seg_w = ((total_w - pad * 2.0) / options.len() as f32).max(1.0);
@@ -977,29 +986,27 @@ fn segmented_control(
 
         let is_selected = i == selected;
         if is_selected {
-            theme::paint_glass_card(
+            theme::paint_glass_surface(
                 ui.painter(),
                 seg_rect,
                 7.0,
-                GlassTier::Surface,
-                false,
-                false,
-                palette,
+                palette.glass_hover,
+                Stroke::new(1.0_f32, palette.hairline_hover),
+                palette.top_catchlight,
+                0.35,
             );
         } else if hovered {
             ui.painter().rect_filled(
                 seg_rect,
                 Rounding::same(7.0),
-                palette.surface_hover.linear_multiply(0.45),
+                palette.glass_rest.linear_multiply(0.55),
             );
         }
 
-        let text_color = if is_selected {
-            palette.text_active
-        } else if hovered {
+        let text_color = if is_selected || hovered {
             palette.text_primary
         } else {
-            palette.text_muted
+            palette.text_secondary
         };
         ui.painter().text(
             seg_rect.center(),
@@ -1030,21 +1037,21 @@ fn diag_row(ui: &mut egui::Ui, key: &str, val: &str, palette: ThemePalette) {
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new(key)
-                .font(FontId::proportional(11.5))
-                .color(palette.text_muted),
+                .font(FontId::proportional(12.0))
+                .color(palette.text_secondary),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(val)
-                    .font(FontId::proportional(11.5))
+                    .font(FontId::monospace(11.5))
                     .color(palette.text_primary),
             );
         });
     });
 }
 
-/// Quiet ghost toolbar/rail icon button (transparent resting state, soft hover wash,
-/// subtle neutral active tint — never a solid orange square).
+/// Quiet ghost icon button: transparent at rest, soft glass circle/pill on hover,
+/// subtle `16%` tint when toggled — never a solid orange square.
 #[allow(clippy::too_many_arguments)]
 fn ghost_icon_button(
     ui: &mut egui::Ui,
@@ -1052,7 +1059,7 @@ fn ghost_icon_button(
     enabled: bool,
     toggled: bool,
     size: Vec2,
-    rounding: f32,
+    radius: f32,
     palette: ThemePalette,
     tooltip: &str,
 ) -> bool {
@@ -1069,29 +1076,29 @@ fn ghost_icon_button(
     }
 
     let fill = if down {
-        palette.surface_hover
+        palette.glass_hover
     } else if hovered {
-        palette.surface_hover.linear_multiply(0.75)
+        palette.glass_hover.linear_multiply(0.85)
     } else if toggled {
-        palette.surface
+        palette.glass_rest.linear_multiply(0.85)
     } else {
         Color32::TRANSPARENT
     };
     let border = if toggled {
-        Stroke::new(1.0_f32, palette.border_hover)
+        Stroke::new(1.0_f32, palette.hairline)
     } else {
         Stroke::NONE
     };
     let fg = if !enabled {
-        palette.text_muted.linear_multiply(0.42)
+        palette.text_disabled
     } else if toggled || hovered {
-        palette.text_active
-    } else {
         palette.text_primary
+    } else {
+        palette.text_secondary
     };
 
     let painter = ui.painter();
-    painter.rect(rect, Rounding::same(rounding), fill, border);
+    painter.rect(rect, Rounding::same(radius), fill, border);
     let c = rect.center();
     let stroke = Stroke::new(1.5_f32, fg);
 
@@ -1185,9 +1192,9 @@ fn draw_search_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
 
 fn draw_pin_dot_icon(painter: &egui::Painter, c: Pos2, pinned: bool, color: Color32) {
     if pinned {
-        painter.circle_filled(c, 3.6, color);
+        painter.circle_filled(c, 3.4, color);
     } else {
-        painter.circle_stroke(c, 3.6, Stroke::new(1.3_f32, color));
+        painter.circle_stroke(c, 3.4, Stroke::new(1.3_f32, color));
     }
 }
 
