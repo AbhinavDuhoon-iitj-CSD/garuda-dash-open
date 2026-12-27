@@ -1,0 +1,10 @@
+[package]
+name = "browser-engine"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+browser-core = { path = "../browser-core" }
+url = "2.5"
+servo = "0.9.0"
+embedder_traits = { package = "servo-embedder-traits", version = "=0.9.0" }

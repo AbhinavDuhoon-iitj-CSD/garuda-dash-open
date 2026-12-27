@@ -1,0 +1,8 @@
+[package]
+name = "browser-tabs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+browser-core = { path = "../browser-core" }
+url = "2.5"
