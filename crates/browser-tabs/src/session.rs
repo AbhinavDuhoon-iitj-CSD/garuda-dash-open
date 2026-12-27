@@ -72,6 +72,27 @@ pub struct SessionData {
     /// Idle seconds before a background tab is put to sleep.
     #[serde(default = "default_sleep_secs")]
     pub sleep_after_secs: u64,
+    /// Browser chrome UI scale percentage (`100`, `110`, or `120`). Never alters web zoom.
+    #[serde(default = "default_ui_scale_percent")]
+    pub ui_scale_percent: u16,
+}
+
+/// Supported chrome UI scale presets (percentage).
+pub const UI_SCALE_PRESETS: &[u16] = &[100, 110, 120];
+
+pub fn normalize_ui_scale_percent(percent: u16) -> u16 {
+    if UI_SCALE_PRESETS.contains(&percent) {
+        return percent;
+    }
+    UI_SCALE_PRESETS
+        .iter()
+        .copied()
+        .min_by_key(|&preset| preset.abs_diff(percent))
+        .unwrap_or(100)
+}
+
+fn default_ui_scale_percent() -> u16 {
+    100
 }
 
 fn default_sleep_secs() -> u64 {
@@ -107,6 +128,7 @@ impl Default for SessionData {
             warm_tabs: false,
             sidebar_visible: true,
             sleep_after_secs: default_sleep_secs(),
+            ui_scale_percent: default_ui_scale_percent(),
         }
     }
 }

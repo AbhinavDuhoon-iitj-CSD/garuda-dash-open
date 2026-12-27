@@ -218,8 +218,15 @@ impl EguiInputBridge {
         }
     }
 
-    pub fn take_raw_input(&mut self, width_px: u32, height_px: u32, scale_factor: f64) -> RawInput {
-        let ppp = scale_factor.max(0.5) as f32;
+    pub fn take_raw_input(
+        &mut self,
+        width_px: u32,
+        height_px: u32,
+        native_scale_factor: f64,
+        ui_scale: f64,
+    ) -> RawInput {
+        let native_ppp = native_scale_factor.max(0.5) as f32;
+        let ppp = (native_scale_factor.max(0.5) * ui_scale.clamp(0.5, 2.0)) as f32;
         let mut raw_input = RawInput {
             viewport_id: egui::ViewportId::ROOT,
             screen_rect: Some(Rect::from_min_size(
@@ -235,7 +242,7 @@ impl EguiInputBridge {
             .viewports
             .entry(egui::ViewportId::ROOT)
             .or_default()
-            .native_pixels_per_point = Some(ppp);
+            .native_pixels_per_point = Some(native_ppp);
         raw_input
     }
 

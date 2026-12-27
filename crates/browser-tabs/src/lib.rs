@@ -520,6 +520,7 @@ mod tests {
             warm_tabs: true,
             sidebar_visible: false,
             sleep_after_secs: 120,
+            ui_scale_percent: 110,
         };
 
         save_session(&tmp_path, &data).unwrap();
@@ -527,6 +528,18 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_path);
 
         assert_eq!(loaded, data);
+    }
+
+    #[test]
+    fn ui_scale_presets_normalize() {
+        use session::{normalize_ui_scale_percent, UI_SCALE_PRESETS};
+        assert_eq!(UI_SCALE_PRESETS, &[100, 110, 120]);
+        assert_eq!(normalize_ui_scale_percent(100), 100);
+        assert_eq!(normalize_ui_scale_percent(110), 110);
+        assert_eq!(normalize_ui_scale_percent(120), 120);
+        assert_eq!(normalize_ui_scale_percent(90), 100);
+        assert_eq!(normalize_ui_scale_percent(112), 110);
+        assert_eq!(normalize_ui_scale_percent(150), 120);
     }
 
     #[test]

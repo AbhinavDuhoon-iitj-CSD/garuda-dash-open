@@ -73,6 +73,8 @@ pub struct ThemePalette {
     pub accent_halo: Color32,
     /// Garuda Cyan (`#00D4FF` dark / `#0099CC` light) — focus, links, section labels.
     pub cyan: Color32,
+    /// High-contrast `2px` keyboard focus ring (`>= 3:1` in both themes).
+    pub focus_ring: Color32,
     /// Mint (`#38EF7D` dark / `#059669` light) — healthy / low RAM / HTTPS lock.
     pub status_positive: Color32,
     /// Amber (`#FF8A2B` dark / `#EA580C` light) — medium RAM / Rust highlight.
@@ -109,6 +111,7 @@ impl ThemePalette {
             accent_label: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             accent_halo: Color32::from_rgba_unmultiplied(0xC5, 0x0E, 0xD2, 42),
             cyan: Color32::from_rgb(0x00, 0xD4, 0xFF),
+            focus_ring: Color32::from_rgb(0x00, 0xD4, 0xFF),
             status_positive: Color32::from_rgb(0x38, 0xEF, 0x7D),
             status_warning: Color32::from_rgb(0xFF, 0x8A, 0x2B),
             status_negative: Color32::from_rgb(0xFF, 0x38, 0x64),
@@ -143,6 +146,8 @@ impl ThemePalette {
             accent_label: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             accent_halo: Color32::from_rgba_unmultiplied(0xB8, 0x0E, 0xC4, 34),
             cyan: Color32::from_rgb(0x00, 0x99, 0xCC),
+            // Darker shade on light frost canvas for > 5:1 WCAG contrast.
+            focus_ring: Color32::from_rgb(0x00, 0x6B, 0x94),
             status_positive: Color32::from_rgb(0x05, 0x96, 0x69),
             status_warning: Color32::from_rgb(0xEA, 0x58, 0x0C),
             status_negative: Color32::from_rgb(0xE1, 0x1D, 0x48),
@@ -288,6 +293,15 @@ pub fn paint_horizontal_gradient_pill(
     }
 
     painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paint a crisp `2px` keyboard focus ring (`>= 3:1` contrast in both themes).
+pub fn paint_focus_ring(painter: &egui::Painter, rect: Rect, radius: f32, palette: ThemePalette) {
+    painter.rect_stroke(
+        rect.expand(1.5),
+        Rounding::same(radius + 1.5),
+        Stroke::new(2.0_f32, palette.focus_ring),
+    );
 }
 
 /// Paint a frosted glass surface purely in `egui` (zero framebuffer blur, zero extra FBO):

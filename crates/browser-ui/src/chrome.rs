@@ -47,6 +47,7 @@ pub enum ChromeAction {
     /// Sleep background tabs, clear the HTTP cache and return free memory to the OS.
     TrimMemory,
     SetSleepAfter(u64),
+    SetUiScale(u16),
     OpenExternally,
 }
 
@@ -86,6 +87,7 @@ pub struct ChromeState {
     pub backdrop_dark: Option<TextureHandle>,
     pub backdrop_light: Option<TextureHandle>,
     pub sleep_after_secs: u64,
+    pub ui_scale_percent: u16,
     pub window_hidden: bool,
     trim_notice: Option<(String, Instant)>,
     ram_mb: u64,
@@ -128,6 +130,7 @@ impl ChromeState {
             backdrop_dark: None,
             backdrop_light: None,
             sleep_after_secs: browser_tabs::TAB_SUSPEND_IDLE_SECS,
+            ui_scale_percent: 100,
             window_hidden: false,
             trim_notice: None,
             ram_mb,
@@ -625,10 +628,13 @@ fn draw_tab_bar(
                 );
             }
 
-            if show_close && close_resp.on_hover_text("Close tab").clicked() {
+            if show_close && close_resp.on_hover_text(if cfg!(target_os = "macos") { "Close tab (⌘W)" } else { "Close tab (Ctrl+W)" }).clicked() {
                 actions.push(ChromeAction::CloseTab(tab.id));
             } else if body_resp.clicked() {
                 actions.push(ChromeAction::SelectTab(tab.id));
+            }
+            if body_resp.has_focus() {
+                theme::paint_focus_ring(painter, pill_rect, 9.0, palette);
             }
         }
 
@@ -640,7 +646,7 @@ fn draw_tab_bar(
             Vec2::new(26.0, 26.0),
             8.0,
             palette,
-            "New tab",
+            if cfg!(target_os = "macos") { "New tab (⌘T)" } else { "New tab (Ctrl+T)" },
         ) {
             actions.push(ChromeAction::NewTab);
         }
@@ -903,6 +909,9 @@ fn draw_nav_bar(
             if pill.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
+            if pill.has_focus() {
+                theme::paint_focus_ring(ui.painter(), rss_rect, 12.0, palette);
+            }
             if pill.on_hover_text(tip).clicked() {
                 actions.push(ChromeAction::TrimMemory);
             }
@@ -934,6 +943,9 @@ fn draw_sidebar(
                 hovered,
                 palette,
             );
+            if resp.has_focus() {
+                theme::paint_focus_ring(ui.painter(), rect, 11.0, palette);
+            }
             if resp.on_hover_text(&pin.title).clicked() {
                 actions.push(ChromeAction::Navigate(pin.url.clone()));
             }
@@ -1047,6 +1059,19 @@ fn draw_settings_inspector(
         .clicked()
     {
         actions.push(ChromeAction::OpenExternally);
+    }
+
+    ui.add_space(18.0);
+
+    section_heading(ui, "UI SCALE", palette);
+    ui.add_space(6.0);
+    let scale_presets = browser_tabs::session::UI_SCALE_PRESETS;
+    let scale_idx = scale_presets
+        .iter()
+        .position(|&p| p == state.ui_scale_percent)
+        .unwrap_or(0);
+    if let Some(next) = segmented_control(ui, &["100%", "110%", "120%"], scale_idx, palette, "seg_ui_scale") {
+        actions.push(ChromeAction::SetUiScale(scale_presets[next]));
     }
 
     ui.add_space(18.0);
@@ -1209,6 +1234,9 @@ fn segmented_control(
             text_color,
         );
 
+        if resp.has_focus() {
+            theme::paint_focus_ring(ui.painter(), seg_rect, 7.0, palette);
+        }
         if resp.clicked() && !is_selected {
             clicked = Some(i);
         }
@@ -1305,6 +1333,9 @@ fn ghost_icon_button(
         NavIcon::Gear => draw_gear_icon(painter, c, stroke),
     }
 
+    if resp.has_focus() {
+        theme::paint_focus_ring(painter, rect, radius, palette);
+    }
     let resp = resp.on_hover_text(tooltip);
     enabled && resp.clicked()
 }

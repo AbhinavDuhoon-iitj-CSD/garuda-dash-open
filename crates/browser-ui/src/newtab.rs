@@ -224,6 +224,9 @@ pub fn draw_newtab_page(
                     FontId::proportional(13.0),
                     palette.accent_label,
                 );
+                if btn_resp.has_focus() {
+                    theme::paint_focus_ring(ui.painter(), btn_rect, btn_r, palette);
+                }
 
                 // Borderless text input between search icon and CTA
                 let input_rect = Rect::from_min_max(
@@ -438,6 +441,9 @@ fn draw_speed_dial_card(
         );
     }
 
+    if card_resp.has_focus() {
+        theme::paint_focus_ring(painter, rect, 16.0, palette);
+    }
     if remove_resp.on_hover_text("Remove shortcut").clicked() {
         Some(ChromeAction::RemovePin(pin.url.clone()))
     } else if card_resp.clicked() {
@@ -486,6 +492,9 @@ fn draw_add_card(ui: &mut egui::Ui, width: f32, height: f32, palette: ThemePalet
 
     let icon_center = Pos2::new(rect.center().x, rect.top() + 34.0);
     icons::paint_beauty_add_icon(painter, icon_center, 38.0, hovered, palette);
+    if resp.has_focus() {
+        theme::paint_focus_ring(painter, rect, 16.0, palette);
+    }
 
     let fg = if hovered {
         palette.text_primary

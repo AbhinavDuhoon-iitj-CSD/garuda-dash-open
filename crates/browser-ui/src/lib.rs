@@ -489,10 +489,15 @@ impl RunningState {
         }
     }
 
+    fn ui_scale(&self) -> f64 {
+        browser_tabs::session::normalize_ui_scale_percent(self.chrome.ui_scale_percent) as f64
+            / 100.0
+    }
+
     fn content_viewport(&self, win_size: PhysicalSize<u32>) -> ContentViewport {
         ContentViewport::compute(
             win_size,
-            self.window.scale_factor(),
+            self.window.scale_factor() * self.ui_scale(),
             self.chrome.sidebar_visible,
             self.chrome.settings_open,
         )
@@ -581,6 +586,7 @@ impl RunningState {
             warm_tabs: self.chrome.warm_tabs,
             sidebar_visible: self.chrome.sidebar_visible,
             sleep_after_secs: self.chrome.sleep_after_secs,
+            ui_scale_percent: self.chrome.ui_scale_percent,
         };
         if let Err(e) = save_session(path, &data) {
             eprintln!("Failed to save session: {e}");
@@ -1163,6 +1169,13 @@ impl RunningState {
                     self.session_dirty = true;
                     self.window.request_redraw();
                 }
+                ChromeAction::SetUiScale(percent) => {
+                    let normalized = browser_tabs::session::normalize_ui_scale_percent(percent);
+                    self.chrome.ui_scale_percent = normalized;
+                    self.egui_ctx.set_zoom_factor(normalized as f32 / 100.0);
+                    self.session_dirty = true;
+                    viewport_changed = true;
+                }
                 ChromeAction::StartWindowDrag => {
                     self.chrome_dragging = false;
                     let _ = self.window.drag_window();
@@ -1358,9 +1371,10 @@ impl RunningState {
             sleeping_tabs: self.tab_manager.suspended_count(),
             scale_factor: scale_factor as f32,
         };
+        let ui_scale = self.ui_scale();
         let raw_input =
             self.input_bridge
-                .take_raw_input(win_size.width, win_size.height, scale_factor);
+                .take_raw_input(win_size.width, win_size.height, scale_factor, ui_scale);
         let tab_manager = &self.tab_manager;
         let chrome = &mut self.chrome;
         let mut actions = Vec::new();
@@ -1808,6 +1822,10 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
         );
         chrome.garuda_texture = garuda_texture;
         chrome.sleep_after_secs = session.sleep_after_secs;
+        let initial_ui_scale =
+            browser_tabs::session::normalize_ui_scale_percent(session.ui_scale_percent);
+        chrome.ui_scale_percent = initial_ui_scale;
+        egui_ctx.set_zoom_factor(initial_ui_scale as f32 / 100.0);
 
         let now = Instant::now();
         let mut state = RunningState {
@@ -1891,7 +1909,7 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
-                state.egui_ctx.set_zoom_factor(1.0);
+                state.egui_ctx.set_zoom_factor(state.ui_scale() as f32);
                 let size = state.window.inner_size();
                 state.handle_resize(size);
             }
@@ -1927,7 +1945,9 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
                             ));
                         }
                     }
-                    state.input_bridge.on_cursor_moved(position, scale);
+                    state
+                        .input_bridge
+                        .on_cursor_moved(position, scale * state.ui_scale());
                     state.window.request_redraw();
                 } else {
                     if !state.pointer_in_content {
@@ -2053,9 +2073,10 @@ impl ApplicationHandler<BrowserEvent> for BrowserApp {
                     state.bump_scroll(SCROLL_PUMP_DURATION);
                     state.window.request_redraw();
                 } else {
-                    state
-                        .input_bridge
-                        .on_mouse_wheel(delta, state.window.scale_factor().max(0.5));
+                    state.input_bridge.on_mouse_wheel(
+                        delta,
+                        state.window.scale_factor().max(0.5) * state.ui_scale(),
+                    );
                     state.window.request_redraw();
                 }
             }
